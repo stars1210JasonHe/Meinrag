@@ -342,6 +342,35 @@ class Settings(BaseSettings):
     # False = the pre-token behaviour (X-User-Id owner check only); tests use it.
     client_memory_require_token: bool = True
 
+    # ─── Client memory P2: fact extraction (design v0.5 §3, §7, §8) ──────────
+    # Off by default. When on, every new session is extracted right after it is stored
+    # (same request), and POST /memory/clients/{id}/extract re-extracts all sessions.
+    # Extraction SENDS THE SESSION TEXT to the provider (design §6 D0, row "抽取"):
+    # do not enable it on real client data until Yeqiu has decided that row.
+    client_memory_extraction_enabled: bool = False
+    # "openai" = OpenAI chat completions (openai_api_key). "fake" = the deterministic
+    # rule-based extractor in app/memory/extraction.py: no network, for smoke tests.
+    client_memory_extraction_provider: Literal["openai", "fake"] = "openai"
+    # NO DEFAULT on purpose: which model extracts is undecided. Enabled + empty = refused
+    # at startup (validator below) and again per request.
+    client_memory_extraction_model: str = ""
+    client_memory_extraction_timeout_s: float = Field(120.0, gt=0)
+    # Sessions longer than this are not sent to the extractor (counted as
+    # 'session_too_long'); no splitting in P2.
+    client_memory_extraction_max_chars: int = Field(60_000, ge=1)
+    # Quote check (design §2.2): a quote shorter than this, after whitespace
+    # normalisation, is dropped.
+    client_memory_quote_min_chars: int = Field(8, ge=1)
+    # Speaker roles from turn labels (case-insensitive substring match). A label matching
+    # neither list is the CLIENT in a client_conversation session, 'unknown' elsewhere.
+    client_memory_lawyer_speaker_labels: list[str] = ["律师", "lawyer", "attorney", "counsel"]
+    client_memory_assistant_speaker_labels: list[str] = ["助手", "助理", "assistant", "cicero"]
+    # Arm C (design §7/§8): top-k verbatim chunks + at most N passages reached via facts.
+    client_memory_recall_c_k: int = Field(10, ge=1, le=50)
+    client_memory_recall_c_max_fact_passages: int = Field(5, ge=0, le=20)
+    # How many fact hits are followed to their passages (before the cap above).
+    client_memory_recall_c_fact_fetch_k: int = Field(10, ge=1)
+
     # Web search fallback
     web_search_enabled: bool = True
     web_search_max_results: int = 9
@@ -428,6 +457,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"CLIENT_MEMORY_RERANK_PROVIDER={self.client_memory_rerank_provider!r} is not "
                 "implemented; only 'none' is available for client memory.")
+        if self.client_memory_extraction_enabled and not self.client_memory_extraction_model.strip():
+            raise ValueError(
+                "CLIENT_MEMORY_EXTRACTION_ENABLED=true requires CLIENT_MEMORY_EXTRACTION_MODEL. "
+                "There is deliberately no default extraction model.")
         if self.client_memory_embedding_provider == "local" and not self.client_memory_embedding_model:
             raise ValueError("CLIENT_MEMORY_EMBEDDING_PROVIDER=local requires "
                              "CLIENT_MEMORY_EMBEDDING_MODEL (a sentence-transformers model name).")
