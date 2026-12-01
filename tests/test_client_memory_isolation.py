@@ -55,7 +55,8 @@ def _mem_client_with_marker(c) -> str:
     r = c.post("/memory/clients", json={"display_name": f"客户{MARK}"})
     assert r.status_code == 201
     cid = r.json()["client_id"]
-    r = c.post(f"/memory/clients/{cid}/sessions", json={"text": MEM_SESSION, "source": MARK})
+    r = c.post(f"/memory/clients/{cid}/sessions", json={"text": MEM_SESSION, "source": MARK,
+                                                               "source_type": "client_conversation"})
     assert r.status_code == 201, r.text
     # The marker IS in client memory (otherwise every absence below is trivial).
     hits = c.post(f"/memory/clients/{cid}/recall", json={"query": MARK}).json()["results"]
@@ -289,3 +290,25 @@ def test_memory_tables_and_index_are_referenced_only_inside_the_module():
                 offenders[rel] = hit
     assert "app/memory/service.py" in seen and "app/db/models.py" in seen   # control
     assert offenders == {}
+
+
+
+def test_memory_package_never_reaches_the_app_reranker_or_retrieval_pipeline():
+    """The app reranker follows RERANK_PROVIDER(_OVERRIDE), a hosted service in
+    production; retrieve_and_rank has the process-global BM25 cache, query expansion
+    and web search. Client memory must reach none of them."""
+    forbidden_modules = ("app.services.retrieval", "app.services.web_search")
+    forbidden_names = ("_get_reranker", "_rerank_results", "retrieve_and_rank",
+                       "_build_hybrid_retriever", "_bm25_cache")
+    files = sorted((REPO / "app" / "memory").glob("*.py")) + [REPO / "app" / "routers" / "memory.py"]
+    assert len(files) >= 6
+    for py in files:
+        mods = _imports_of(py)
+        assert not any(m.startswith(forbidden_modules) for m in mods), (py.name, mods)
+        assert not any(m.endswith(forbidden_names) for m in mods), (py.name, mods)
+        code = py.read_text(encoding="utf-8")
+        for name in forbidden_names:
+            assert not re.search(rf"\b{name}\s*\(", code), (py.name, name)
+    # CONTROL: the same scanner flags the module that does use them.
+    chain_imports = _imports_of(REPO / "app" / "services" / "retrieval.py")
+    assert any(m.endswith("_bm25_cache") for m in chain_imports)

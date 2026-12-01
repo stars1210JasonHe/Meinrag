@@ -36,8 +36,9 @@ def _create(c, user, name):
     return r.json()["client_id"]
 
 
-def _ingest(c, user, cid, text, **kw):
-    r = c.post(f"/memory/clients/{cid}/sessions", json={"text": text, **kw}, headers=h(user))
+def _ingest(c, user, cid, text, source_type="client_conversation", **kw):
+    r = c.post(f"/memory/clients/{cid}/sessions",
+               json={"text": text, "source_type": source_type, **kw}, headers=h(user))
     assert r.status_code == 201, r.text
     return r.json()["session_id"]
 
@@ -80,6 +81,7 @@ class TestOwnerCheck:
                 "sessions": c.get(f"/memory/clients/{cid}/sessions", headers=h(user)),
                 "session": c.get(f"/memory/clients/{cid}/sessions/{session[cid]}", headers=h(user)),
                 "recall": _recall(c, user, cid, q),
+                "full_text": c.get(f"/memory/clients/{cid}/full_text", headers=h(user)),
                 "list": c.get("/memory/clients", headers=h(user)),
             }
             seen[(user, cid)] = " ".join(r.text for r in calls.values())
@@ -88,11 +90,12 @@ class TestOwnerCheck:
                 assert calls["recall"].status_code == 200
                 assert any(marker[cid] in r["text"] for r in calls["recall"].json()["results"])
                 assert marker[cid] in calls["session"].json()["text"]
+                assert marker[cid] in calls["full_text"].json()["text"]
             else:
-                for name in ("get", "sessions", "session", "recall"):
+                for name in ("get", "sessions", "session", "recall", "full_text"):
                     assert calls[name].status_code == 404, (user, cid, name)
                     assert calls[name].json() == ref.json(), "404 body differs: existence oracle"
-                w = c.post(f"/memory/clients/{cid}/sessions", json={"text": "x：注入\ny：注入"},
+                w = c.post(f"/memory/clients/{cid}/sessions", json={"source_type": "client_conversation", "text": "x：注入\ny：注入"},
                            headers=h(user))
                 assert w.status_code == 404
                 assert c.delete(f"/memory/clients/{cid}", headers=h(user)).status_code == 404
@@ -163,7 +166,7 @@ def test_every_chunk_is_an_exact_slice_of_its_session(api):
     c, ctx, _ = api
     cid = _create(c, "alice", "客户")
     sx = _ingest(c, "alice", cid, SESSION_X, source="meeting-1")
-    sy = _ingest(c, "alice", cid, SESSION_Y, source="notes")
+    sy = _ingest(c, "alice", cid, SESSION_Y, source="notes", source_type="manual_note")
     originals = {sx: SESSION_X, sy: SESSION_Y}
     for sid, text in originals.items():
         detail = c.get(f"/memory/clients/{cid}/sessions/{sid}", headers=h("alice")).json()
@@ -182,6 +185,7 @@ def test_every_chunk_is_an_exact_slice_of_its_session(api):
     for r in res:
         assert r["text"] == originals[r["session_id"]][r["start_char"]:r["end_char"]]
         assert r["occurred_at"] and r["source"] in ("meeting-1", "notes")
+        assert r["source_type"] == {sx: "client_conversation", sy: "manual_note"}[r["session_id"]]
 
 
 async def _all_chunks(db, cid):
@@ -216,9 +220,9 @@ def test_session_size_limit_and_empty_text(api):
     c, ctx, _ = api
     cid = _create(c, "alice", "客户")
     limit = ctx["settings"].client_memory_max_session_chars
-    r = c.post(f"/memory/clients/{cid}/sessions", json={"text": "字" * (limit + 1)}, headers=h("alice"))
+    r = c.post(f"/memory/clients/{cid}/sessions", json={"source_type": "client_conversation", "text": "字" * (limit + 1)}, headers=h("alice"))
     assert r.status_code == 422 and "CLIENT_MEMORY_MAX_SESSION_CHARS" in r.text
-    r = c.post(f"/memory/clients/{cid}/sessions", json={"text": "  \n "}, headers=h("alice"))
+    r = c.post(f"/memory/clients/{cid}/sessions", json={"source_type": "client_conversation", "text": "  \n "}, headers=h("alice"))
     assert r.status_code == 422
 
 
@@ -268,7 +272,7 @@ def test_delete_via_api(api):
     for resp in (c.get(f"/memory/clients/{a}", headers=h("alice")),
                  c.get(f"/memory/clients/{a}/sessions/{sa}", headers=h("alice")),
                  _recall(c, "alice", a, "DELMARKA"),
-                 c.post(f"/memory/clients/{a}/sessions", json={"text": "复活"}, headers=h("alice")),
+                 c.post(f"/memory/clients/{a}/sessions", json={"source_type": "client_conversation", "text": "复活"}, headers=h("alice")),
                  c.delete(f"/memory/clients/{a}", headers=h("alice"))):
         assert resp.status_code == 404
     assert a not in c.get("/memory/clients", headers=h("alice")).text
@@ -288,7 +292,7 @@ def test_deleting_client_answers_409_and_delete_resumes(api):
     assert c.get(f"/memory/clients/{a}", headers=h("alice")).json()["status"] == "deleting"
     assert _recall(c, "alice", a, "内容").status_code == 409
     assert c.get(f"/memory/clients/{a}/sessions", headers=h("alice")).status_code == 409
-    assert c.post(f"/memory/clients/{a}/sessions", json={"text": "客户：新\n律师：好"},
+    assert c.post(f"/memory/clients/{a}/sessions", json={"source_type": "client_conversation", "text": "客户：新\n律师：好"},
                   headers=h("alice")).status_code == 409
     assert _recall(c, "bob", a, "内容").status_code == 404    # non-owner still sees nothing
     r = c.delete(f"/memory/clients/{a}", headers=h("alice"))
@@ -301,10 +305,11 @@ def _every_route(c, user="alice", cid="0" * 32):
         "create": c.post("/memory/clients", json={"display_name": "x"}, headers=h(user)),
         "list": c.get("/memory/clients", headers=h(user)),
         "get": c.get(f"/memory/clients/{cid}", headers=h(user)),
-        "add_session": c.post(f"/memory/clients/{cid}/sessions", json={"text": "a：b\nc：d"}, headers=h(user)),
+        "add_session": c.post(f"/memory/clients/{cid}/sessions", json={"source_type": "client_conversation", "text": "a：b\nc：d"}, headers=h(user)),
         "sessions": c.get(f"/memory/clients/{cid}/sessions", headers=h(user)),
         "session": c.get(f"/memory/clients/{cid}/sessions/{'1' * 32}", headers=h(user)),
         "recall": c.post(f"/memory/clients/{cid}/recall", json={"query": "q"}, headers=h(user)),
+        "full_text": c.get(f"/memory/clients/{cid}/full_text", headers=h(user)),
         "delete": c.delete(f"/memory/clients/{cid}", headers=h(user)),
     }
 

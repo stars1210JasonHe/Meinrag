@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.db.models import Base, MemoryChunkModel, MemoryClientModel, MemorySessionModel, UserModel
 from app.memory import service as svc
+from app.memory.embeddings import MemoryEmbedder
 from app.memory.index import BM25, EmbeddingModelMismatch, MemoryIndexManager, normalise_vectors
 from app.rag.chain import cjk_aware_preprocess
 from tests._client_memory_fakes import FAKE_MODEL, HashEmbeddings
@@ -50,11 +51,12 @@ def _cid(n: int) -> str:
     return f"{n:032x}"
 
 
-def _index_with(mgr: MemoryIndexManager, cid: str, texts: list[str], model: str = FAKE_MODEL):
+def _index_with(mgr: MemoryIndexManager, cid: str, texts: list[str], model: str = FAKE_MODEL,
+                provider: str = "openai"):
     emb = HashEmbeddings(model=model)
     vecs = normalise_vectors(emb.embed_documents(texts))
     rows = [{"chunk_id": f"c{i}", "session_id": "s", "text": t} for i, t in enumerate(texts)]
-    base = mgr.load(cid, model) or mgr.new_index(model, vecs.shape[1])
+    base = mgr.load(cid, provider, model) or mgr.new_index(provider, model, vecs.shape[1])
     mgr.publish(cid, base.with_added(rows, vecs))
 
 
@@ -63,17 +65,21 @@ class TestIndexManager:
         mgr = MemoryIndexManager(tmp_path, cache_size=4)
         _index_with(mgr, _cid(1), ["租金太高"], model="model-a")
         fresh = MemoryIndexManager(tmp_path, cache_size=4)     # empty cache -> disk
-        assert fresh.load(_cid(1), "model-a") is not None      # control: same model loads
+        assert fresh.load(_cid(1), "openai", "model-a") is not None   # control: same pair loads
         fresh2 = MemoryIndexManager(tmp_path, cache_size=4)
         with pytest.raises(EmbeddingModelMismatch, match="model-a.*model-b"):
-            fresh2.load(_cid(1), "model-b")
+            fresh2.load(_cid(1), "openai", "model-b")
         with pytest.raises(EmbeddingModelMismatch):            # cached path checks too
-            fresh.load(_cid(1), "model-b")
+            fresh.load(_cid(1), "openai", "model-b")
+        with pytest.raises(EmbeddingModelMismatch, match="openai.*local"):   # provider alone
+            MemoryIndexManager(tmp_path, cache_size=4).load(_cid(1), "local", "model-a")
+        meta = (tmp_path / _cid(1) / "index" / "meta.json").read_text(encoding="utf-8")
+        assert '"embedding_provider": "openai"' in meta and '"embedding_model": "model-a"' in meta
 
     def test_reload_from_disk_gives_same_rows_and_search(self, tmp_path):
         mgr = MemoryIndexManager(tmp_path, cache_size=4)
         _index_with(mgr, _cid(2), ["方案B租金", "hello lease", "静安区房子"])
-        ci = MemoryIndexManager(tmp_path, cache_size=4).load(_cid(2), FAKE_MODEL)
+        ci = MemoryIndexManager(tmp_path, cache_size=4).load(_cid(2), "openai", FAKE_MODEL)
         assert [r["text"] for r in ci.rows] == ["方案B租金", "hello lease", "静安区房子"]
         q = normalise_vectors([HashEmbeddings().embed_query("静安区")])[0]
         assert ci.vector_search(np.asarray(q), 1)[0][0]["text"] == "静安区房子"
@@ -89,7 +95,7 @@ class TestIndexManager:
         for n in (1, 2, 3):
             _index_with(mgr, _cid(n), [f"文本{n}"])
         assert mgr.cached_client_ids() == [_cid(2), _cid(3)]
-        assert mgr.load(_cid(1), FAKE_MODEL) is not None       # evicted -> reloads from disk
+        assert mgr.load(_cid(1), "openai", FAKE_MODEL) is not None   # evicted -> reloads from disk
 
     async def test_lru_never_evicts_a_client_whose_write_lock_is_held(self, tmp_path):
         mgr = MemoryIndexManager(tmp_path, cache_size=1)
@@ -118,7 +124,7 @@ class TestRecoveryScope:
         a, b = _cid(0xA), _cid(0xB)
         orphan = _plant_prev(mgr.client_dir(a), "CLIENT_A_MARKER")
         mgr.client_dir(b).mkdir(parents=True)
-        assert mgr.load(b, FAKE_MODEL) is None
+        assert mgr.load(b, "openai", FAKE_MODEL) is None
         assert not (mgr.client_dir(b) / "index").exists()
         assert orphan.exists()
 
@@ -131,7 +137,7 @@ class TestRecoveryScope:
         live = mgr.client_dir(b) / "index"
         os.replace(live, mgr.client_dir(b) / ".prev-1-crash")
         fresh = MemoryIndexManager(tmp_path, cache_size=4)
-        ci = fresh.load(b, FAKE_MODEL)
+        ci = fresh.load(b, "openai", FAKE_MODEL)
         assert ci is not None and ci.rows[0]["text"] == "B的内容"
 
     def test_control_shared_parent_layout_does_adopt(self, tmp_path):
@@ -176,13 +182,14 @@ async def _new_client(factory, user="alice", name="客户"):
 async def _ingest(factory, index, cid, text, user="alice", emb=None, **kw):
     async with factory() as db:
         return await svc.ingest_session(
-            db, index, emb or HashEmbeddings(), embedding_model=FAKE_MODEL,
-            client_id=cid, user_id=user, text=text, occurred_at=None, source=None, **CHUNK, **kw)
+            db, index, MemoryEmbedder(emb or HashEmbeddings(), "openai", FAKE_MODEL),
+            client_id=cid, user_id=user, text=text, source_type="client_conversation",
+            occurred_at=None, source=None, **CHUNK, **kw)
 
 
 async def _recall(factory, index, cid, q, k=5):
     async with factory() as db:
-        return await svc.recall(db, index, HashEmbeddings(), embedding_model=FAKE_MODEL,
+        return await svc.recall(db, index, MemoryEmbedder(HashEmbeddings(), "openai", FAKE_MODEL),
                                 client_id=cid, query=q, k=k, fetch_k=50, rrf_k=60)
 
 
@@ -331,3 +338,37 @@ class TestDeleteWriteRace:
         await asyncio.wait_for(writer, 10)
         assert index.refused_writes == 0
         assert any("RESURRECT" in h["text"] for h in await _recall(factory, index, a, "RESURRECT"))
+
+
+class TestInProcessLock:
+    """The per-client asyncio.Lock is what serialises ingest and delete in P1."""
+
+    async def test_delete_waits_for_a_writer_inside_the_lock_then_removes_its_write(self, env):
+        factory, index = env
+        a = await _new_client(factory)
+        in_lock, release = asyncio.Event(), asyncio.Event()
+
+        async def inside():
+            in_lock.set()
+            await release.wait()
+
+        writer = asyncio.create_task(_ingest(
+            factory, index, a, "客户：INLOCK 已通过检查的写入。\n律师：好。\n", _inside_lock=inside))
+        await asyncio.wait_for(in_lock.wait(), 10)          # writer passed its check, holds the lock
+
+        async def _delete():
+            async with factory() as db:
+                return await svc.delete_client(db, index, a, "alice")
+        deleter = asyncio.create_task(_delete())
+        await asyncio.sleep(0.2)
+        assert not deleter.done(), "delete did not wait for the lock"
+        assert (await _counts(factory, index, a))["client_status"] == "deleting"
+
+        release.set()
+        await asyncio.wait_for(writer, 10)                  # its write lands...
+        rem = await asyncio.wait_for(deleter, 10)           # ...then the delete removes it
+        assert svc.all_zero(rem), rem
+        n = await _counts(factory, index, a)
+        assert n["memory_sessions"] == 0 and n["memory_chunks"] == 0
+        assert not n["dir"] and not n["cached"] and n["client_status"] == "deleted"
+        assert index.refused_writes == 0
