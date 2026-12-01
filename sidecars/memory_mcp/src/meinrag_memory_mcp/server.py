@@ -25,6 +25,7 @@ from starlette.applications import Starlette
 from .audit import AuditLog, token_fingerprint
 from .backend import Backend, BackendError, check_id, memory_path
 from .config import Settings, load_settings
+from .ui import build_ui_routes, is_public
 
 logger = logging.getLogger("meinrag_memory_mcp")
 
@@ -57,6 +58,8 @@ class BearerPresenceMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if is_public(scope):        # the /ui static shell only (exact paths, GET/HEAD)
             return await self.app(scope, receive, send)
         parsed = parse_bearer(scope.get("headers") or [])
         if parsed is None:
@@ -300,6 +303,8 @@ def build_app(settings: Settings, *, audit: AuditLog | None = None,
     audit = audit or AuditLog(settings.audit_log_path)
     mcp = build_server(settings, audit=audit, transport=transport)
     app = mcp.streamable_http_app()
+    # Read-only viewer on the same port; /mcp routing is untouched.
+    app.router.routes.extend(build_ui_routes(Backend(settings, transport=transport), audit))
     app.add_middleware(BearerPresenceMiddleware, audit=audit)
     return app
 

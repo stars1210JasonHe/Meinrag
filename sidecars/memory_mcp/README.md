@@ -48,6 +48,50 @@ reimplement any memory logic.
 
 Tool descriptions and the server instructions are in Chinese and English.
 
+## Viewer (`/ui`, read-only)
+
+A browser page on the same port: `http://<host>:8770/ui`. It is Chinese, works on a
+phone, and follows the system light/dark setting.
+
+- **Token.** The page asks for the client-memory token and keeps it in
+  `sessionStorage` only: no cookies, no `localStorage`, never in a URL. Closing the tab
+  clears it. A 401 from the backend clears it as well.
+- **Auth.** `/ui`, `/ui/app.js` and `/ui/app.css` are public and contain no data. Every
+  data call goes to `/ui/api/...` with `Authorization: Bearer`. Those calls pass the same
+  Bearer-presence middleware as `/mcp` (no Bearer → 401, no backend call), and the header
+  is forwarded to the backend byte for byte. The sidecar still holds no secret.
+- **Read-only.** The page can:
+  - list clients;
+  - show a client's session timeline (time, a coloured label 客户/律师/助手/备注,
+    source, character count);
+  - open a session's full verbatim text;
+  - run a recall search with k = 5/10/30. The hit is highlighted in its session, using
+    the chunk's `start_char`/`end_char` when they check out, otherwise a substring
+    search.
+
+  There are no create, add or delete routes. Recall is a POST, so the query never appears
+  in a URL or an access log.
+- **Data routes.**
+
+  | Route | Audit tool name |
+  |---|---|
+  | `GET /ui/api/clients` | `ui_list_clients` |
+  | `GET /ui/api/clients/{id}/sessions` | `ui_list_sessions` (returns the client and its sessions) |
+  | `GET /ui/api/clients/{id}/sessions/{sid}` | `ui_get_session` |
+  | `POST /ui/api/clients/{id}/recall` `{"query", "k"}` | `ui_recall` |
+
+  The audit line format is the same as for the MCP tools, with no text, query, name or
+  token.
+- **Browser hardening.**
+  - Every response carries a strict CSP: `default-src 'none'`; script, style, connect
+    and img are `'self'` only; no `unsafe-inline`, no external hosts; `frame-ancestors
+    'none'`.
+  - It also carries `nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control:
+    no-store`.
+  - Client text is untrusted. It reaches the DOM only through `textContent` /
+    `createTextNode`, and `app.js` contains no HTML sink. The tests run the renderers in
+    a fake DOM that throws on `innerHTML`, using `<script>` / `<img onerror>` payloads.
+
 ## Errors
 
 Backend failures become short, fixed `ToolError` messages. A message never contains the
@@ -127,6 +171,15 @@ The real ASGI app runs (auth middleware + FastMCP streamable HTTP) with an
 - the audit fields;
 - a leak sweep with token and text markers over the audit file, all loggers at DEBUG,
   stdout and stderr, each with a positive control.
+- viewer (`tests/test_ui.py`):
+  - `/ui` is served with no token and the CSP present;
+  - `/ui/api/*` gives a 401 with 0 backend calls;
+  - the header is passed through byte-exact;
+  - there are no write routes;
+  - the audit format matches;
+  - a leak sweep with a positive control;
+  - the XSS payloads are rendered through `tests/ui_dom_check.js` (needs `node`; the test
+    is skipped without it locally and required under `CI`), with a positive control.
 
 ## Docker
 
