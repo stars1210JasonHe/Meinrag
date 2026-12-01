@@ -2,15 +2,19 @@
 
 Every route:
   - is gated by CLIENT_MEMORY_ENABLED (404 when off, see require_client_memory_enabled);
-  - per-client routes take the client from resolve_client_scope -- never from the
-    path parameter directly -- so a token layer can pin the client server-side by
-    replacing that one dependency;
-  - answers 404 for a client that does not exist, is deleted, OR belongs to another
-    user (same body), and 409 for the owner's own client while it is being deleted.
+  - then requires `Authorization: Bearer <token>` (CLIENT_MEMORY_REQUIRE_TOKEN, default
+    true; app.dependencies.get_memory_principal): missing / malformed / unknown /
+    revoked -> 401 with one generic body. THE TOKEN IS THE ISOLATION BOUNDARY (design
+    §6): per-client routes take the client from resolve_client_scope, which answers 404
+    for any client outside the token's granted set;
+  - answers 404 for a client that does not exist, is deleted, is not granted to the
+    token, OR belongs to another user (same body), and 409 for the owner's own client
+    while it is being deleted.
 
-The owner check uses X-User-Id, which is caller-supplied and falls back to "admin".
-It keeps honest callers apart; it is NOT the isolation boundary (design §4: the
-token layer is). This router must never be added to frontend/nginx.conf.
+The owner check (owner_user_id == the token's owner; X-User-Id only when tokens are
+off) still runs as an AUXILIARY check. With a token, X-User-Id has no effect.
+Tokens are issued/granted/revoked only by `python -m app.memory.tokens`; no HTTP route
+touches them. This router must never be added to frontend/nginx.conf.
 
 No LLM, no query expansion, no web search, no hosted rerank anywhere in P1.
 Nothing is written to chat_sessions / chat_messages.
@@ -33,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.dependencies import (
-    ClientScope, get_client_memory_index, get_current_user, get_db,
+    ClientScope, MemoryPrincipal, get_client_memory_index, get_db, get_memory_principal,
     get_settings, require_client_memory_enabled, resolve_client_scope,
 )
 from app.memory import service as svc
@@ -82,7 +86,8 @@ class _MemoryRoute(APIRoute):
 router = APIRouter(
     prefix="/memory",
     tags=["Client memory"],
-    dependencies=[Depends(require_client_memory_enabled)],
+    # Order matters: disabled -> 404 before any auth; then the bearer token (401).
+    dependencies=[Depends(require_client_memory_enabled), Depends(get_memory_principal)],
     route_class=_MemoryRoute,
 )
 
@@ -112,9 +117,9 @@ def _client_info(c) -> ClientInfo:
 async def create_client(
     body: ClientCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: str = Depends(get_current_user),
+    principal: MemoryPrincipal = Depends(get_memory_principal),
 ):
-    c = await svc.create_client(db, current_user, body.display_name)
+    c = await svc.create_client(db, principal.user_id, body.display_name, principal.token_id)
     # Commit HERE, inside _MemoryRoute's guard. get_db's own commit runs in the
     # dependency teardown, outside the guard, where a failure would reach the global
     # handler's logger.exception. Every /memory write commits before returning.
@@ -125,9 +130,9 @@ async def create_client(
 @router.get("/clients", response_model=list[ClientInfo])
 async def list_clients(
     db: AsyncSession = Depends(get_db),
-    current_user: str = Depends(get_current_user),
+    principal: MemoryPrincipal = Depends(get_memory_principal),
 ):
-    return [_client_info(c) for c in await svc.list_clients(db, current_user)]
+    return [_client_info(c) for c in await svc.list_clients(db, principal.user_id, principal.token_id)]
 
 
 @router.get("/clients/{client_id}", response_model=ClientInfo)

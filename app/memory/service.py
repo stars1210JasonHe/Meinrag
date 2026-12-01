@@ -61,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     MEMORY_SOURCE_TYPES, MemoryChunkModel, MemoryClientModel, MemorySessionModel,
+    MemoryTokenClientModel,
 )
 from app.memory.chunking import split_session
 from app.memory.embeddings import MemoryEmbedder, MemoryEmbeddingUnavailable
@@ -145,21 +146,32 @@ async def get_active_client(db: AsyncSession, client_id: str, user_id: str) -> M
     return c
 
 
-async def create_client(db: AsyncSession, user_id: str, display_name: str) -> MemoryClientModel:
+async def create_client(db: AsyncSession, user_id: str, display_name: str,
+                        token_id: str | None = None) -> MemoryClientModel:
+    """Create a client; with a token, grant it to that token in the SAME transaction
+    (the caller commits once), so a client never exists unreachable by its creator."""
     c = MemoryClientModel(client_id=new_id(), display_name=display_name,
                           owner_user_id=user_id, status="active")
     db.add(c)
     await db.flush()
+    if token_id is not None:
+        db.add(MemoryTokenClientModel(token_id=token_id, client_id=c.client_id))
+        await db.flush()
     return c
 
 
-async def list_clients(db: AsyncSession, user_id: str) -> list[MemoryClientModel]:
-    return list((await db.execute(
-        select(MemoryClientModel)
-        .where(MemoryClientModel.owner_user_id == user_id,
-               MemoryClientModel.status != "deleted")
-        .order_by(MemoryClientModel.created_at)
-    )).scalars())
+async def list_clients(db: AsyncSession, user_id: str,
+                       token_id: str | None = None) -> list[MemoryClientModel]:
+    """The caller's live clients; with a token, only the clients granted to it."""
+    stmt = (select(MemoryClientModel)
+            .where(MemoryClientModel.owner_user_id == user_id,
+                   MemoryClientModel.status != "deleted")
+            .order_by(MemoryClientModel.created_at))
+    if token_id is not None:
+        stmt = stmt.join(MemoryTokenClientModel,
+                         MemoryTokenClientModel.client_id == MemoryClientModel.client_id
+                         ).where(MemoryTokenClientModel.token_id == token_id)
+    return list((await db.execute(stmt)).scalars())
 
 
 async def session_chunk_counts(db: AsyncSession, client_id: str) -> dict[str, int]:
@@ -423,6 +435,7 @@ async def remaining(db: AsyncSession, index: MemoryIndexManager, client_id: str)
             (MemoryClientModel.status != "deleted") | (MemoryClientModel.display_name != DELETED_NAME)),
         "memory_sessions": await _count(MemorySessionModel),
         "memory_chunks": await _count(MemoryChunkModel),
+        "memory_token_clients": await _count(MemoryTokenClientModel),
         "index_dir_exists": index.client_dir(client_id).exists(),
         "cache_entries": int(client_id in index.cached_client_ids()),
     }
@@ -447,7 +460,8 @@ async def delete_client(
     async with index.lock(client_id):
         await get_owned_client(db, client_id, user_id)
         index.drop_client(client_id)
-        for model in (MemoryChunkModel, MemorySessionModel):
+        # Grants go in the same transaction: a 'deleted' client is reachable by no token.
+        for model in (MemoryChunkModel, MemorySessionModel, MemoryTokenClientModel):
             await db.execute(delete(model).where(model.client_id == client_id))
         await db.execute(
             update(MemoryClientModel)
