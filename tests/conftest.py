@@ -6,9 +6,29 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.pool import StaticPool
 
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
 from app.config import Settings
 from app.db.models import Base, UserModel
 from app.db.repositories import DocumentRepository, UserRepository, ChatSessionRepository
+
+
+# Enforce foreign keys on EVERY SQLite engine the tests create (sync engines and the
+# sync side of every async engine), as PostgreSQL does in production. SQLite ignores
+# FKs unless this PRAGMA is set per connection; without it, a unit-of-work ordering
+# bug (child row flushed before its parent) passes here and fails on Postgres --
+# 2026-05-28 (anonymization mappings) and 2026-12-01 (memory_chunks before
+# memory_sessions, found by the NAS smoke test). tests/test_sqlite_fk_enforced.py
+# checks this reaches each kind of engine.
+@event.listens_for(Engine, "connect")
+def _sqlite_enforce_foreign_keys(dbapi_conn, _record):
+    module = type(dbapi_conn).__module__
+    if "sqlite" not in module:
+        return
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA foreign_keys=ON")
+    cur.close()
 
 
 TEST_DIR = Path("data/test_pytest")
