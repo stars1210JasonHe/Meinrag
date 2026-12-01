@@ -131,6 +131,110 @@ def is_garbage_table(markdown: str) -> bool:
     return False
 
 
+_TABLE_SEPARATOR_RE = re.compile(r"^\|?[\s\-:|]+\|?$")
+# Where a too-long row may be cut, best first. "" = hard cut at the budget.
+_ROW_CUT_POINTS = ("\n", "。", "；", ";", "|", "，", ",", " ")
+
+
+def _cut_long_text(text: str, budget: int) -> list[str]:
+    """Cut `text` into pieces of at most `budget` chars, losslessly.
+
+    Prefers the last cut point (sentence end, cell border, comma, space) inside
+    the budget; falls back to a hard cut. "".join(result) == text.
+    """
+    pieces: list[str] = []
+    rest = text
+    while len(rest) > budget:
+        window = rest[:budget]
+        cut = -1
+        for sep in _ROW_CUT_POINTS:
+            pos = window.rfind(sep)
+            if pos > budget // 4:  # never leave a sliver
+                cut = pos + len(sep)
+                break
+        if cut <= 0:
+            cut = budget
+        pieces.append(rest[:cut])
+        rest = rest[cut:]
+    if rest:
+        pieces.append(rest)
+    return pieces
+
+
+def normalize_table_padding(table: str) -> str:
+    """Collapse column-width padding in a markdown table.
+
+    docling >= 2.8x pads every cell to its column width (measured 2026-12-01: a 611-row table
+    was 1,259,270 chars, 1,087,645 of them spaces; the same table ingested in June with an older
+    docling had no padding). Padding carries no content but inflates chunks, dilutes embeddings
+    and makes the header row as wide as the widest row. Table lines only: runs of spaces/tabs
+    become one space, and separator dashes become "---". Non-table lines are left untouched.
+    """
+    out = []
+    for line in table.split("\n"):
+        if line.lstrip().startswith("|"):
+            line = re.sub(r"[ \t]{2,}", " ", line)
+            if _TABLE_SEPARATOR_RE.match(line.strip()):
+                line = re.sub(r"-{4,}", "---", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def split_table_markdown(table: str, max_chars: int) -> list[str]:
+    """Split a markdown table into parts of at most `max_chars` chars each.
+
+    Every part repeats the header (header row + `|---|` separator when present)
+    so it stays a readable table. A single row longer than the budget is cut
+    into pieces (each under the header). Tables with no separator row, or with
+    fewer than 3 lines, are split too: the cap is a hard guarantee, because an
+    uncapped table chunk once reached 171,396 chars and was unreadable through
+    the MCP (2026-12-01).
+
+    No content is dropped: the body rows (and row pieces) appear in order across
+    the parts. If the header itself is longer than half the budget it is not
+    repeated; it is treated as body text instead.
+    """
+    if max_chars <= 0 or len(table) <= max_chars:
+        return [table]
+
+    lines = table.split("\n")
+    if len(lines) >= 2 and _TABLE_SEPARATOR_RE.match(lines[1].strip()) and "-" in lines[1]:
+        header_lines, body = lines[:2], lines[2:]
+    else:
+        header_lines, body = lines[:1], lines[1:]
+    header = "\n".join(header_lines)
+    if len(header) > max_chars // 2:
+        header, body = "", lines
+
+    prefix = header + "\n" if header else ""
+    budget = max_chars - len(prefix)
+
+    parts: list[str] = []
+    current: list[str] = []
+    size = 0
+
+    def flush():
+        nonlocal current, size
+        if current:
+            parts.append(prefix + "\n".join(current))
+            current, size = [], 0
+
+    for row in body:
+        if len(row) > budget:
+            flush()
+            for piece in _cut_long_text(row, budget):
+                parts.append(prefix + piece)
+            continue
+        add = len(row) + (1 if current else 0)
+        if current and size + add > budget:
+            flush()
+            add = len(row)
+        current.append(row)
+        size += add
+    flush()
+    return parts or [table]
+
+
 def _trigram_set(text: str) -> set[str]:
     """Generate character trigrams from normalized text."""
     t = text.lower().strip()
@@ -166,6 +270,12 @@ def deduplicate_chunks(chunks: list, threshold: float = 0.7) -> list:
 
     kept = []
     for chunk in chunks:
+        # Parts of one split table are distinct rows under a repeated header, so they look
+        # alike by construction (penalty-standard tables repeat near-identical clauses).
+        # Never drop one as a "duplicate": that would silently delete table rows.
+        if (getattr(chunk, "metadata", None) or {}).get("table_part"):
+            kept.append(chunk)
+            continue
         text = chunk.page_content.strip()
         is_dup = False
         for existing in kept:

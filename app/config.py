@@ -82,6 +82,11 @@ class Settings(BaseSettings):
     # Chunking
     chunk_size: int = 1000
     chunk_overlap: int = 200
+    # Max chars of one TABLE chunk. 0 = 3 x chunk_size (the cap the enhanced/vision paths
+    # always used). Tables over the cap are split by rows, header repeated; a single row
+    # over the cap is cut. Before this, docling emitted each table whole (one reached
+    # 171,396 chars, 2026-12-01).
+    table_chunk_max_chars: int = 0
 
     # Document parsing mode:
     #   "default"  — text-only extraction (fast, all file types)
@@ -389,6 +394,11 @@ class Settings(BaseSettings):
                 'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
             )
         return self
+
+
+def table_chunk_cap(settings: "Settings") -> int:
+    """Effective max chars of one table chunk (see Settings.table_chunk_max_chars)."""
+    return settings.table_chunk_max_chars if settings.table_chunk_max_chars > 0 else settings.chunk_size * 3
 
 
 def get_settings() -> Settings:
