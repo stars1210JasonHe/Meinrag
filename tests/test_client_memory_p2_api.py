@@ -561,3 +561,73 @@ def test_delete_leaves_zero_p2_rows_and_no_fact_index(env):
     assert env.counts(b) == before
     # the tombstone refuses re-extraction
     assert env.c.post(f"/memory/clients/{a}/extract", headers=env.h()).status_code == 404
+
+
+# ─── entities, event dates ───────────────────────────────────────────────────
+def _single_user_env(tmp_path, script):
+    app, ctx, fake = _env(tmp_path, script=script)
+    c = TestClient(app)
+    c.__enter__()
+
+    async def setup():
+        async with ctx["session_factory"]() as db:
+            db.add(UserModel(user_id="alice", display_name="a"))
+            await db.commit()
+            return {"A": await tk.issue_token(db, "a", "alice")}
+    return app, c, Env(c, ctx, fake, c.portal.call(setup))
+
+
+def test_entity_aliases_merge_and_every_mention_survives_the_graph(tmp_path):
+    script = {
+        "Plan": [CandidateFact("document", "提到Plan B", "我们先看看Plan B的条款", entities=("Plan B",))],
+        "plan": [CandidateFact("document", "提到plan b", "我觉得plan b的条款可以", entities=("plan  b",))],
+    }
+    app, c, e = _single_user_env(tmp_path, script)
+    try:
+        cid = e.client()
+        e.add(cid, "律师：我们先看看Plan B的条款。\n客户：好。\n", A_TIME)
+        e.add(cid, "客户：我觉得plan b的条款可以。\n律师：好。\n", B_TIME)
+        g = e.get(cid, "graph")
+        ents = [n for n in g["nodes"] if n["kind"] == "entity"]
+        assert len(ents) == 1 and sorted(ents[0]["aliases"]) == ["Plan B", "plan b"]
+        # both facts keep their edge to the one entity: no mention was dropped
+        assert sum(1 for x in g["edges"] if x["kind"] == "mentions") == 2
+        assert g["dropped_at_read"] == 0
+    finally:
+        c.__exit__(None, None, None)
+        app.dependency_overrides.clear()
+
+
+def test_orphan_entities_are_removed_on_re_extraction(tmp_path):
+    script = {"方案B": [CandidateFact("client_statement", "x", "我不同意这个价格，太高了", entities=("方案B",))]}
+    app, c, e = _single_user_env(tmp_path, script)
+    try:
+        cid = e.client()
+        e.add(cid, S_A, A_TIME)
+        assert e.counts(cid)["memory_entities"] == 1          # control
+        script["方案B"] = [CandidateFact("client_statement", "x", "我不同意这个价格，太高了")]
+        assert e.c.post(f"/memory/clients/{cid}/extract", headers=e.h()).status_code == 200
+        n = e.counts(cid)
+        assert n["memory_entities"] == 0 and n["memory_fact_entities"] == 0 and n["memory_facts"] == 1
+    finally:
+        c.__exit__(None, None, None)
+        app.dependency_overrides.clear()
+
+
+def test_timeline_uses_event_date_when_given(tmp_path):
+    script = {
+        "买的": [CandidateFact("client_statement", "2019年买房", "这套房子是2019年买的", event_date=date(2019, 5, 1))],
+        "过户": [CandidateFact("client_statement", "要过户", "我想下个月办过户手续")],
+    }
+    app, c, e = _single_user_env(tmp_path, script)
+    try:
+        cid = e.client()
+        e.add(cid, "客户：我想下个月办过户手续。\n律师：好。\n", A_TIME)
+        e.add(cid, "客户：这套房子是2019年买的。\n律师：明白。\n", B_TIME)   # said later, about earlier
+        items = e.get(cid, "timeline")["items"]
+        assert [(i["time"], i["time_basis"]) for i in items] == [("2019-05-01", "event_date"),
+                                                                 ("2026-01-10", "stated_at")]
+        assert items[0]["stated_at"].startswith("2026-03-05")
+    finally:
+        c.__exit__(None, None, None)
+        app.dependency_overrides.clear()

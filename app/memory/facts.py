@@ -37,7 +37,7 @@ from app.memory import service as svc
 from app.memory.embeddings import MemoryEmbedder
 from app.memory.extraction import (
     QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor, FactRef,
-    SessionInput, ValidationReport, _ts, base_status, normalise_ws, plan_supersession,
+    SessionInput, ValidationReport, _ts, base_status, normalise_key, plan_supersession,
     quote_still_valid, turn_spans, validate_candidates,
 )
 from app.memory.index import MemoryIndexManager, normalise_vectors
@@ -409,7 +409,8 @@ async def graph(db: AsyncSession, client_id: str) -> dict:
             continue
         text = sessions[f.session_id].text
         mention = text[fe.mention_start:fe.mention_end]
-        if normalise_ws(mention)[0].strip() != e.name:
+        # Same comparison key the entity was merged by (an alias may differ from e.name).
+        if normalise_key(mention) != e.name_key:
             dropped_read += 1
             continue
         node = ent_nodes.get(e.entity_id)
