@@ -8,6 +8,9 @@
   forwarded byte-for-byte to the backend's /memory routes. This sidecar holds no secret.
 - **Read-only.** Only list/get/recall routes exist. Recall is a POST so the query never
   appears in a URL (and therefore never in an access log).
+- **P2 (0.3.0).** GET facts / timeline / open-items / graph and POST recall-c (arm C, a
+  read: it takes a query like recall). The backend's POST .../extract is a WRITE (it runs
+  the LLM extractor and replaces facts) and has NO route here.
 - **Audit.** One line per API call, in the same format as the MCP tools, with tool names
   `ui_*`. It never contains text, query, display_name or token.
 - **Client text** is returned only as JSON (nosniff). The page builds its DOM with
@@ -155,6 +158,50 @@ def build_ui_routes(backend: Backend, audit: AuditLog) -> list[Route]:
                               {"query": query, "k": k})
         return await run(request, "ui_recall", cid, len(query), steps)
 
+    # ── P2: read-only views over the extracted facts ────────────────────────────
+    def p2_get(tool: str, leaf: str):
+        """GET /ui/api/clients/{client_id}/<leaf> -> GET /memory/clients/<id>/<leaf>.
+        No query parameters are forwarded (the page never sends any)."""
+        async def handler(request: Request) -> Response:
+            try:
+                (cid,) = ids(request, "client_id")
+            except BackendError as exc:
+                return _err(exc.status, str(exc))
+
+            async def steps(call):
+                return await call("GET", memory_path("clients", cid, leaf))
+            return await run(request, tool, cid, 0, steps)
+        return handler
+
+    async def recall_c(request: Request) -> Response:
+        try:
+            (cid,) = ids(request, "client_id")
+        except BackendError as exc:
+            return _err(exc.status, str(exc))
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            return _err(413, "Request too large.")
+        try:
+            data = json.loads(body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return _err(400, "Body must be JSON.")
+        if not isinstance(data, dict):
+            return _err(422, "Body must be a JSON object.")
+        query, k = data.get("query"), data.get("k")
+        if not isinstance(query, str) or not query.strip():
+            return _err(422, "query must be a non-empty string.")
+        # k is optional here: absent = the backend's CLIENT_MEMORY_RECALL_C_K.
+        if k is not None and (not isinstance(k, int) or isinstance(k, bool)
+                              or k not in ALLOWED_K):
+            return _err(422, "k must be an integer 1..50.")
+        payload: dict[str, Any] = {"query": query}
+        if k is not None:
+            payload["k"] = k
+
+        async def steps(call):
+            return await call("POST", memory_path("clients", cid, "recall-c"), payload)
+        return await run(request, "ui_recall_c", cid, len(query), steps)
+
     return [
         Route("/ui", static("index.html"), methods=["GET", "HEAD"]),
         Route("/ui/", static("index.html"), methods=["GET", "HEAD"]),
@@ -165,4 +212,13 @@ def build_ui_routes(backend: Backend, audit: AuditLog) -> list[Route]:
         Route("/ui/api/clients/{client_id}/sessions/{session_id}", get_session,
               methods=["GET"]),
         Route("/ui/api/clients/{client_id}/recall", recall, methods=["POST"]),
+        Route("/ui/api/clients/{client_id}/facts", p2_get("ui_facts", "facts"),
+              methods=["GET"]),
+        Route("/ui/api/clients/{client_id}/timeline", p2_get("ui_timeline", "timeline"),
+              methods=["GET"]),
+        Route("/ui/api/clients/{client_id}/open-items",
+              p2_get("ui_open_items", "open-items"), methods=["GET"]),
+        Route("/ui/api/clients/{client_id}/graph", p2_get("ui_graph", "graph"),
+              methods=["GET"]),
+        Route("/ui/api/clients/{client_id}/recall-c", recall_c, methods=["POST"]),
     ]

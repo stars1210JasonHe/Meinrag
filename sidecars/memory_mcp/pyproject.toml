@@ -1,6 +1,6 @@
 [project]
 name = "meinrag-memory-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP sidecar for MEINRAG client memory (/memory): pass-through bearer auth, audit log, no secrets."
 readme = "README.md"
 requires-python = ">=3.12"

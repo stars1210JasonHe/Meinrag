@@ -36,6 +36,10 @@
       <h2 id="client-name"></h2>
       <form id="search-form" class="search" autocomplete="off">
         <input id="q" type="search" placeholder="在此客户的记录中检索" maxlength="2000" required>
+        <select id="mode" aria-label="检索方式">
+          <option value="recall" selected>原文检索</option>
+          <option value="recall-c">检索 C（原文 + 事实）</option>
+        </select>
         <select id="k" aria-label="结果数">
           <option value="5">5 条</option>
           <option value="10" selected>10 条</option>
@@ -44,8 +48,35 @@
         <button type="submit">检索</button>
       </form>
       <div id="hits"></div>
-      <h3>会谈时间线</h3>
-      <ol id="timeline" class="timeline"></ol>
+      <div id="tabs" class="tabs" role="tablist">
+        <button id="tabbtn-sessions" type="button" role="tab" aria-selected="true">会谈</button>
+        <button id="tabbtn-facts" type="button" role="tab" aria-selected="false">事实</button>
+        <button id="tabbtn-ftimeline" type="button" role="tab" aria-selected="false">时间线</button>
+        <button id="tabbtn-open" type="button" role="tab" aria-selected="false">待办</button>
+        <button id="tabbtn-graph" type="button" role="tab" aria-selected="false">关系图</button>
+      </div>
+      <div id="tab-sessions" role="tabpanel">
+        <h3>会谈时间线</h3>
+        <ol id="timeline" class="timeline"></ol>
+      </div>
+      <div id="tab-facts" role="tabpanel" hidden>
+        <p class="hint">事实由模型从会谈中抽取，每条都附原文引语；点击可在原文中查看。事实是“某人说过什么”，不是事实本身已被证实。</p>
+        <div id="facts-box"></div>
+      </div>
+      <div id="tab-ftimeline" role="tabpanel" hidden>
+        <div id="ftimeline-box"></div>
+      </div>
+      <div id="tab-open" role="tabpanel" hidden>
+        <div id="open-box"></div>
+      </div>
+      <div id="tab-graph" role="tabpanel" hidden>
+        <div id="graph-empty"></div>
+        <div id="graph-wrap" hidden>
+          <p class="hint">外圈为实体（人、机构、物、地点），内圈为事实；实线：事实提到实体；虚线：取代关系。点击节点查看相关事实。</p>
+          <svg id="graph-svg" class="graph" role="img" aria-label="关系图"></svg>
+        </div>
+        <div id="node-detail"></div>
+      </div>
     </section>
 
     <section id="session" hidden>
