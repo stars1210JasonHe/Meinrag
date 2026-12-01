@@ -18,18 +18,21 @@ Nothing is written to chat_sessions / chat_messages.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from langchain_core.embeddings import Embeddings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.dependencies import (
-    ClientScope, get_client_memory_index, get_current_user, get_db, get_embeddings,
+    ClientScope, get_client_memory_index, get_current_user, get_db,
     get_settings, require_client_memory_enabled, resolve_client_scope,
 )
 from app.memory import service as svc
+from app.memory.embeddings import (
+    MemoryEmbedder, MemoryEmbeddingUnavailable, get_client_memory_embedder,
+)
 from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
-    ClientCreate, ClientInfo, DeleteResponse, RecallHit, RecallRequest, RecallResponse,
+    ClientCreate, ClientInfo, DeleteResponse, FullTextResponse, RecallHit, RecallRequest,
+    RecallResponse,
     SessionCreate, SessionDetail, SessionSummary,
 )
 
@@ -49,6 +52,10 @@ def _http(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail="Client is being deleted")
     if isinstance(exc, EmbeddingModelMismatch):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, MemoryEmbeddingUnavailable):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, svc.InvalidSourceType):
+        return HTTPException(status_code=422, detail=f"Invalid source_type {exc}")
     if isinstance(exc, svc.EmptySession):
         return HTTPException(status_code=422, detail="Session text has no content")
     raise exc
@@ -93,7 +100,7 @@ async def add_session(
     scope: ClientScope = Depends(resolve_client_scope),
     settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
-    embeddings: Embeddings = Depends(get_embeddings),
+    embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
     index: MemoryIndexManager = Depends(get_client_memory_index),
 ):
     if len(body.text) > settings.client_memory_max_session_chars:
@@ -103,16 +110,17 @@ async def add_session(
                    f"{settings.client_memory_max_session_chars} (CLIENT_MEMORY_MAX_SESSION_CHARS)")
     try:
         session, n = await svc.ingest_session(
-            db, index, embeddings,
-            embedding_model=svc.embedding_model_name(embeddings, settings.openai_embedding_model),
+            db, index, embedder,
             client_id=scope.client_id, user_id=scope.user_id,
-            text=body.text, occurred_at=body.occurred_at, source=body.source,
+            text=body.text, source_type=body.source_type,
+            occurred_at=body.occurred_at, source=body.source,
             chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap,
         )
     except Exception as e:
         raise _http(e)
     return SessionSummary(session_id=session.session_id, occurred_at=session.occurred_at,
-                          source=session.source, char_count=len(session.text), chunk_count=n)
+                          source=session.source, source_type=session.source_type,
+                          char_count=len(session.text), chunk_count=n)
 
 
 @router.get("/clients/{client_id}/sessions", response_model=list[SessionSummary])
@@ -126,7 +134,7 @@ async def list_sessions(
         raise _http(e)
     counts = await svc.session_chunk_counts(db, scope.client_id)
     return [SessionSummary(session_id=s.session_id, occurred_at=s.occurred_at, source=s.source,
-                           char_count=len(s.text), chunk_count=counts.get(s.session_id, 0))
+                           source_type=s.source_type, char_count=len(s.text), chunk_count=counts.get(s.session_id, 0))
             for s in await svc.list_sessions(db, scope.client_id)]
 
 
@@ -145,8 +153,22 @@ async def get_session(
         raise HTTPException(status_code=404, detail="Session not found")
     counts = await svc.session_chunk_counts(db, scope.client_id)
     return SessionDetail(session_id=s.session_id, occurred_at=s.occurred_at, source=s.source,
-                         char_count=len(s.text), chunk_count=counts.get(s.session_id, 0),
+                         source_type=s.source_type, char_count=len(s.text), chunk_count=counts.get(s.session_id, 0),
                          text=s.text)
+
+
+@router.get("/clients/{client_id}/full_text", response_model=FullTextResponse)
+async def full_text(
+    scope: ClientScope = Depends(resolve_client_scope),
+    db: AsyncSession = Depends(get_db),
+):
+    """All of the client's sessions, verbatim, in occurred_at order (evaluation's
+    full-context control arm). No embedding, no outbound call."""
+    try:
+        await svc.get_active_client(db, scope.client_id, scope.user_id)
+    except Exception as e:
+        raise _http(e)
+    return FullTextResponse(**await svc.full_text(db, scope.client_id))
 
 
 @router.post("/clients/{client_id}/recall", response_model=RecallResponse)
@@ -155,16 +177,16 @@ async def recall(
     scope: ClientScope = Depends(resolve_client_scope),
     settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
-    embeddings: Embeddings = Depends(get_embeddings),
+    embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
     index: MemoryIndexManager = Depends(get_client_memory_index),
 ):
     try:
         await svc.get_active_client(db, scope.client_id, scope.user_id)
         hits = await svc.recall(
-            db, index, embeddings,
-            embedding_model=svc.embedding_model_name(embeddings, settings.openai_embedding_model),
+            db, index, embedder,
             client_id=scope.client_id, query=body.query, k=body.k,
             fetch_k=max(body.k, settings.client_memory_recall_fetch_k), rrf_k=settings.rrf_k,
+            rerank_provider=settings.client_memory_rerank_provider,
         )
     except Exception as e:
         raise _http(e)

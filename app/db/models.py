@@ -262,8 +262,8 @@ class MemoryClientModel(Base):
     # 'active' | 'deleting' | 'deleted'. 'deleting' is written and committed BEFORE any
     # data is removed, so an interrupted delete is visible and can be resumed. When the
     # delete finishes the row is KEPT as a permanent tombstone ('deleted', display_name
-    # scrubbed): every writer re-reads this row under a row lock in its own write
-    # transaction, so a late write finds 'deleted' instead of finding nothing.
+    # scrubbed): every writer re-reads this row inside the per-client write lock just
+    # before writing, so a late write finds 'deleted' instead of finding nothing.
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -277,8 +277,13 @@ class MemoryClientModel(Base):
     )
 
 
+# Whose words a session holds. Later quote provenance (P2) must never label text as a
+# client statement unless its session is 'client_conversation'.
+MEMORY_SOURCE_TYPES = ("client_conversation", "lawyer_message", "assistant_reply", "manual_note")
+
+
 class MemorySessionModel(Base):
-    """One meeting. `text` is the full verbatim transcript and is never trimmed."""
+    """One meeting/note. `text` is the full verbatim text and is never trimmed."""
     __tablename__ = "memory_sessions"
 
     session_id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -289,6 +294,7 @@ class MemorySessionModel(Base):
     )
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     source: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -297,6 +303,9 @@ class MemorySessionModel(Base):
 
     __table_args__ = (
         Index("ix_memory_sessions_client", "client_id", "occurred_at"),
+        CheckConstraint(
+            "source_type IN ('client_conversation', 'lawyer_message', 'assistant_reply', 'manual_note')",
+            name="ck_memory_session_source_type"),
     )
 
 

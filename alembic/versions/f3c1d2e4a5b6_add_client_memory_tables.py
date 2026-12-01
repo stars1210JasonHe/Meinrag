@@ -55,8 +55,12 @@ def upgrade() -> None:
         ),
         sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("source", sa.String(length=200), nullable=True),
+        sa.Column("source_type", sa.String(length=32), nullable=False),
         sa.Column("text", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "source_type IN ('client_conversation', 'lawyer_message', 'assistant_reply', 'manual_note')",
+            name="ck_memory_session_source_type"),
     )
     op.create_index("ix_memory_sessions_client", "memory_sessions", ["client_id", "occurred_at"])
 

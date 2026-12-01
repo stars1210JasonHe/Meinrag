@@ -3,7 +3,7 @@
 One directory per client, ``<root>/<client_id>/index/``:
     index.faiss   faiss.IndexFlatIP over L2-normalised vectors (score = cosine)
     chunks.json   [{"chunk_id", "session_id", "text"}] in index row order
-    meta.json     {"format", "embedding_model", "dim", "count"}
+    meta.json     {"format", "embedding_provider", "embedding_model", "dim", "count"}
 
 Deliberately NOT a VectorStoreManager: it has no get_all_documents / as_retriever,
 so nothing written for the main index (BM25 builders, edge builders, health) can be
@@ -108,6 +108,7 @@ def normalise_vectors(vectors: list[list[float]]) -> np.ndarray:
 
 @dataclass
 class ClientIndex:
+    embedding_provider: str
     embedding_model: str
     dim: int
     rows: list[dict] = field(default_factory=list)   # chunk_id, session_id, text
@@ -129,7 +130,8 @@ class ClientIndex:
             raise EmbeddingModelMismatch(
                 f"vector dim {vectors.shape[1]} != index dim {self.dim}")
         merged = vectors if self.vectors is None else np.vstack([self.vectors, vectors])
-        new = ClientIndex(self.embedding_model, self.dim, self.rows + rows, merged)
+        new = ClientIndex(self.embedding_provider, self.embedding_model, self.dim,
+                          self.rows + rows, merged)
         new.rebuild()
         return new
 
@@ -220,15 +222,16 @@ class MemoryIndexManager:
                 f"memory index in {d} is inconsistent: faiss={idx.ntotal} rows={len(rows)} "
                 f"meta={meta.get('count')}")
         vectors = idx.reconstruct_n(0, idx.ntotal) if idx.ntotal else None
-        ci = ClientIndex(meta["embedding_model"], int(meta["dim"]), rows, vectors)
+        ci = ClientIndex(meta["embedding_provider"], meta["embedding_model"], int(meta["dim"]),
+                         rows, vectors)
         ci.rebuild()
         return ci
 
-    def load(self, client_id: str, embedding_model: str) -> ClientIndex | None:
+    def load(self, client_id: str, provider: str, model: str) -> ClientIndex | None:
         """The client's index (cached or from disk), or None if it has none yet.
 
-        Raises EmbeddingModelMismatch when the index was built with another model:
-        mixing vectors of two models in one index silently ruins recall.
+        Raises EmbeddingModelMismatch when the index was built with another embedding
+        provider or model: mixing vectors of two models in one index silently ruins recall.
         """
         ci = self._cache.get(client_id)
         if ci is None:
@@ -252,11 +255,12 @@ class MemoryIndexManager:
             self._cache_put(client_id, ci)
         else:
             self._cache.move_to_end(client_id)
-        if ci.embedding_model != embedding_model:
+        if (ci.embedding_provider, ci.embedding_model) != (provider, model):
             raise EmbeddingModelMismatch(
-                f"client memory index for {client_id} was built with embedding model "
-                f"{ci.embedding_model!r}, but the app now uses {embedding_model!r}. "
-                "The index must be rebuilt before it can be searched or extended.")
+                f"client memory index for {client_id} was built with embedding "
+                f"{ci.embedding_provider}:{ci.embedding_model!r}, but client memory now uses "
+                f"{provider}:{model!r}. The index must be rebuilt before it can be searched "
+                "or extended.")
         return ci
 
     def publish(self, client_id: str, ci: ClientIndex | None) -> None:
@@ -284,6 +288,7 @@ class MemoryIndexManager:
             (tmp / "chunks.json").write_text(json.dumps(ci.rows, ensure_ascii=False), encoding="utf-8")
             (tmp / "meta.json").write_text(json.dumps({
                 "format": INDEX_FORMAT,
+                "embedding_provider": ci.embedding_provider,
                 "embedding_model": ci.embedding_model,
                 "dim": ci.dim,
                 "count": len(ci.rows),
@@ -299,8 +304,8 @@ class MemoryIndexManager:
                 shutil.rmtree(tmp, ignore_errors=True)
         self._cache_put(client_id, ci)
 
-    def new_index(self, embedding_model: str, dim: int) -> ClientIndex:
-        ci = ClientIndex(embedding_model, dim)
+    def new_index(self, provider: str, model: str, dim: int) -> ClientIndex:
+        ci = ClientIndex(provider, model, dim)
         ci.rebuild()
         return ci
 

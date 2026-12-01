@@ -312,7 +312,7 @@ class Settings(BaseSettings):
     # transcripts. Off by default: when False every /memory endpoint answers 404,
     # exactly as if the router did not exist.
     client_memory_enabled: bool = False
-    # Root of the per-client indexes: <dir>/<client_id>/index/{index.faiss,index.pkl,meta.json}.
+    # Root of the per-client indexes: <dir>/<client_id>/index/{index.faiss,chunks.json,meta.json}.
     # None = sibling of vectorstore_dir named "vectorstore_memory" (resolved below).
     # Must never be, or sit inside, the main or summary vectorstore dir (validated).
     client_memory_vectorstore_dir: Path | None = None
@@ -324,6 +324,19 @@ class Settings(BaseSettings):
     # Upper bound on one session's verbatim text (characters). Every chunk of it is
     # sent to the embedding API, so this is also a per-request cost ceiling.
     client_memory_max_session_chars: int = Field(500_000, ge=1)
+    # Who embeds client words. "openai" = the app's own embeddings object (the same
+    # provider as the document library); "local" = a sentence-transformers model on
+    # this host, named by client_memory_embedding_model (package imported lazily; it
+    # is not a dependency of the default install). Changing either value makes every
+    # existing client index refuse to load until rebuilt (provider+model are recorded).
+    client_memory_embedding_provider: Literal["openai", "local"] = "openai"
+    client_memory_embedding_model: str = ""
+    # local only: refuse to download a model missing from the local cache.
+    client_memory_embedding_local_files_only: bool = True
+    # Reranker for /memory recall. Only "none" exists in P1 and any other value is refused
+    # at startup. Independent of RERANK_PROVIDER on purpose: the app-wide reranker is a
+    # hosted service in production and would receive the client's verbatim words.
+    client_memory_rerank_provider: str = "none"
 
     # Web search fallback
     web_search_enabled: bool = True
@@ -407,6 +420,13 @@ class Settings(BaseSettings):
         are swept and swapped by FAISSStoreManager, and memory vectors must never sit
         where a main-index code path could pick them up.
         """
+        if self.client_memory_rerank_provider != "none":
+            raise ValueError(
+                f"CLIENT_MEMORY_RERANK_PROVIDER={self.client_memory_rerank_provider!r} is not "
+                "implemented; only 'none' is available for client memory.")
+        if self.client_memory_embedding_provider == "local" and not self.client_memory_embedding_model:
+            raise ValueError("CLIENT_MEMORY_EMBEDDING_PROVIDER=local requires "
+                             "CLIENT_MEMORY_EMBEDDING_MODEL (a sentence-transformers model name).")
         if self.client_memory_vectorstore_dir is None:
             self.client_memory_vectorstore_dir = Path(self.vectorstore_dir).parent / "vectorstore_memory"
         mem = Path(self.client_memory_vectorstore_dir).resolve()
