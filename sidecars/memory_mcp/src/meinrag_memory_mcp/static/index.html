@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>客户记忆查看器</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<div id="app-root">
+  <header class="bar">
+    <h1>客户记忆</h1>
+    <span class="ro">只读</span>
+    <button id="logout" type="button" class="link" hidden>清除令牌</button>
+  </header>
+  <main>
+    <div id="status" role="status" aria-live="polite"></div>
+
+    <section id="login" hidden>
+      <form id="login-form" autocomplete="off">
+        <label for="token">访问令牌</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+        <button type="submit">进入</button>
+      </form>
+      <p class="hint">令牌只保存在本标签页（sessionStorage），关闭标签页即清除；不会写入 Cookie、本地存储或网址。</p>
+    </section>
+
+    <section id="clients" hidden>
+      <h2>客户</h2>
+      <ul id="client-list" class="cards"></ul>
+    </section>
+
+    <section id="client" hidden>
+      <button id="back-clients" type="button" class="link">← 客户列表</button>
+      <h2 id="client-name"></h2>
+      <form id="search-form" class="search" autocomplete="off">
+        <input id="q" type="search" placeholder="在此客户的记录中检索" maxlength="2000" required>
+        <select id="k" aria-label="结果数">
+          <option value="5">5 条</option>
+          <option value="10" selected>10 条</option>
+          <option value="30">30 条</option>
+        </select>
+        <button type="submit">检索</button>
+      </form>
+      <div id="hits"></div>
+      <h3>会谈时间线</h3>
+      <ol id="timeline" class="timeline"></ol>
+    </section>
+
+    <section id="session" hidden>
+      <button id="back-client" type="button" class="link">← 返回时间线</button>
+      <div id="session-meta" class="meta"></div>
+      <p id="session-note" class="hint"></p>
+      <pre id="session-text" class="verbatim"></pre>
+    </section>
+  </main>
+</div>
+<script src="/ui/app.js"></script>
+</body>
+</html>
