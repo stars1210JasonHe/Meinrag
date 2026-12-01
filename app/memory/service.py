@@ -293,6 +293,11 @@ async def ingest_session(
             source=source, source_type=source_type, text=text,
         )
         db.add(session)
+        # Flush the parent BEFORE adding its chunks. There is no relationship() between
+        # the two models, so the unit of work has no dependency to order the INSERTs by
+        # and may emit memory_chunks first -> FK violation on PostgreSQL
+        # (memory_chunks_session_id_fkey; found by the NAS smoke test 2026-12-01).
+        await db.flush()
         rows = []
         for i, c in enumerate(chunks):
             cid = new_id()
