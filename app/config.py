@@ -337,6 +337,10 @@ class Settings(BaseSettings):
     # at startup. Independent of RERANK_PROVIDER on purpose: the app-wide reranker is a
     # hosted service in production and would receive the client's verbatim words.
     client_memory_rerank_provider: str = "none"
+    # Every /memory route requires `Authorization: Bearer <token>` (design §6: the
+    # isolation boundary). Tokens are issued with `python -m app.memory.tokens`.
+    # False = the pre-token behaviour (X-User-Id owner check only); tests use it.
+    client_memory_require_token: bool = True
 
     # Web search fallback
     web_search_enabled: bool = True

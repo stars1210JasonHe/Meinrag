@@ -340,3 +340,54 @@ class MemoryChunkModel(Base):
         Index("ix_memory_chunks_client", "client_id"),
         Index("ix_memory_chunks_session", "session_id", "chunk_index"),
     )
+
+
+class MemoryTokenModel(Base):
+    """A bearer token for /memory (design §6): the isolation boundary.
+
+    Only sha256(raw token) is stored. The raw token is shown once by
+    `python -m app.memory.tokens issue` and exists nowhere else. No HTTP route
+    creates, lists or revokes tokens.
+    """
+    __tablename__ = "memory_tokens"
+
+    token_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    label: Mapped[str] = mapped_column(String(200), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(
+        String(50),
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @staticmethod
+    def hash_raw(raw: str) -> str:
+        """The one definition of how a raw token is stored and looked up."""
+        import hashlib
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class MemoryTokenClientModel(Base):
+    """Which clients a token may reach. A client outside its token's set answers 404."""
+    __tablename__ = "memory_token_clients"
+
+    token_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_tokens.token_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+
+    __table_args__ = (
+        Index("ix_memory_token_clients_client", "client_id"),
+    )
