@@ -1,0 +1,30 @@
+[project]
+name = "meinrag-memory-mcp"
+version = "0.1.0"
+description = "MCP sidecar for MEINRAG client memory (/memory): pass-through bearer auth, audit log, no secrets."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.12,<2",
+    "httpx>=0.27,<1",
+    "starlette>=0.37",
+    "uvicorn>=0.30",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+meinrag-memory-mcp = "meinrag_memory_mcp.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meinrag_memory_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,159 @@
+# meinrag-memory-mcp
+
+An MCP server (streamable HTTP, `/mcp`) that exposes MEINRAG's client memory API
+(`/memory/...`) to an agent. It is a thin proxy with an audit log. It does not
+reimplement any memory logic.
+
+## Auth: pass-through, no secret held here
+
+- The caller sends `Authorization: Bearer <client-memory token>`. The token is issued
+  with `python -m app.memory.tokens issue ...` on the backend.
+- The sidecar forwards that header **byte for byte** to the backend and sends no other
+  identity: no `X-User-Id`, no cookies, no forwarded-for. The backend decides the result:
+  - 401: the token is unknown or revoked.
+  - 404: the client is outside the token's grant.
+- No header, an empty one, a non-Bearer one, or two `Authorization` headers → **401 at
+  the sidecar**, with **no backend call**.
+- The sidecar has no token setting and no token check of its own. Revoking a token on the
+  backend takes effect at once.
+- Ids passed by the model (`client_id`, `session_id`) must match `[A-Za-z0-9_-]{1,64}`,
+  and each one is percent-encoded into the path. A model-chosen id therefore cannot
+  change the route; every call stays under `/memory/`.
+
+## Tools
+
+| Tool | Backend call |
+|---|---|
+| `memory_list_clients()` | `GET /memory/clients` → `{"clients": [...]}` |
+| `memory_create_client(display_name)` | `POST /memory/clients` |
+| `memory_add_session(client_id, text, source_type, occurred_at?, source?)` | `POST /memory/clients/{id}/sessions` |
+| `memory_list_sessions(client_id)` | `GET /memory/clients/{id}/sessions` → `{"sessions": [...]}` |
+| `memory_get_session(client_id, session_id)` | `GET /memory/clients/{id}/sessions/{sid}` |
+| `memory_full_text(client_id)` | `GET /memory/clients/{id}/full_text` |
+| `memory_recall(client_id, query, k=5)` | `POST /memory/clients/{id}/recall` |
+| `memory_delete_client(client_id, confirm_display_name)` | `GET /memory/clients/{id}`, then `DELETE` only if the name matches exactly |
+
+- **`source_type` has no default.** Its value is one of:
+  - `client_conversation`: the client's own words;
+  - `lawyer_message`;
+  - `assistant_reply`;
+  - `manual_note`.
+
+  The tool description tells the model to choose honestly.
+- **`memory_full_text` is the default way to answer** (design arm A: put the whole record
+  in context). `memory_recall` is for clients whose record is too large for that.
+- **Delete** reads the stored `display_name` and compares it with `confirm_display_name`
+  by exact string equality: no trimming, no case folding. On a mismatch it refuses and
+  issues no `DELETE`.
+
+Tool descriptions and the server instructions are in Chinese and English.
+
+## Errors
+
+Backend failures become short, fixed `ToolError` messages. A message never contains the
+backend body, the caller's text, or the httpx exception (which would carry the URL).
+
+| Backend result | Message |
+|---|---|
+| 401 | Unauthorized |
+| 404 | Not found |
+| 409 | Conflict (the client is being deleted, or the embedding model differs) |
+| 413 | Too large |
+| 422 | A fixed checklist of the input limits |
+| 502 | Embedding provider |
+| 503 | Unavailable |
+| other 5xx | Backend error |
+| timeout | Timed out |
+| connection failure | Unreachable |
+| non-JSON body | Non-JSON |
+
+## Audit log
+
+The log (`MEINRAG_AUDIT_LOG`) has one JSON line per tool call, and one per 401 refused
+here. It rotates at 5 MB × 5 files.
+
+```json
+{"ts": "...", "tool": "memory_recall", "client_id": "…", "status": 200,
+ "chars_in": 42, "chars_out": 3120, "duration_ms": 87.3, "token_fp": "1a2b3c4d"}
+```
+
+- `token_fp` is `sha256(token)[:8]`: the first 8 hex digits of `memory_tokens.token_hash`,
+  so a line can be matched to a token row.
+- `status` is the HTTP status of the last backend call, or one of these:
+  - `sidecar_401`
+  - `confirm_mismatch`
+  - `timeout`
+  - `unreachable`
+  - `bad_response`
+  - `no_call`
+- The log **never** contains the token, session text, a query, a display_name or a
+  backend body.
+- A call with a malformed id, or one that fails the MCP argument schema (for example a `k` out of range or a missing
+  `source_type`) is rejected by the MCP layer before the tool runs. It is not audited, and
+  it never reaches the backend.
+
+The process logs nothing else that contains caller data. The uvicorn access log prints
+only the method, path, status and peer address.
+
+## Configuration (environment)
+
+| Variable | Default |
+|---|---|
+| `MEINRAG_BACKEND_URL` | `http://backend:8000` |
+| `MEINRAG_MCP_HOST` / `MEINRAG_MCP_PORT` | `0.0.0.0` / `8770` |
+| `MEINRAG_REQUEST_TIMEOUT` | `60` (seconds) |
+| `MEINRAG_AUDIT_LOG` | `/data/meinrag_mcp_memory_audit.log` |
+
+A bad value (a non-number, a port out of range, a URL that is not http(s)) fails at
+startup. If the audit file cannot be opened, startup also fails.
+
+## Tests (offline)
+
+```bash
+cd sidecars/memory_mcp
+uv sync --group dev
+uv run pytest -q
+```
+
+The real ASGI app runs (auth middleware + FastMCP streamable HTTP) with an
+`httpx.MockTransport` fake backend. Covered:
+
+- the header is forwarded byte-exact;
+- a missing header gives a 401 with 0 backend calls;
+- each tool's method, path and JSON;
+- the error mapping;
+- a delete-name mismatch makes 0 `DELETE` calls;
+- bad ids make 0 calls;
+- the audit fields;
+- a leak sweep with token and text markers over the audit file, all loggers at DEBUG,
+  stdout and stderr, each with a positive control.
+
+## Docker
+
+```bash
+docker build -t meinrag-memory-mcp:0.1.0 sidecars/memory_mcp
+docker run -d --name meinrag-memory-mcp --restart unless-stopped \
+  --network meinrag-deploy_default \
+  -p 127.0.0.1:8770:8770 \
+  -v meinrag-deploy_mcp_audit:/data \
+  -e MEINRAG_BACKEND_URL=http://backend:8000 \
+  meinrag-memory-mcp:0.1.0
+```
+
+- The image runs as uid 10001 (`mcp`), and `/data` must be writable by that user.
+- A **new**, empty named volume inherits the image's `/data` ownership. An existing volume
+  keeps its own ownership, so check it first with
+  `docker run --rm -v meinrag-deploy_mcp_audit:/data python:3.13-slim ls -ln /data`.
+- At runtime the image makes no network call other than to `MEINRAG_BACKEND_URL`. It has
+  no uv, and httpx runs with `trust_env=False`.
+
+## Client config (Claude Code)
+
+```json
+{"mcpServers": {"meinrag-memory": {
+  "type": "http",
+  "url": "http://<host>:8770/mcp",
+  "headers": {"Authorization": "Bearer ${MEINRAG_MEMORY_TOKEN}"}}}}
+```
+
+Keep the token in the client's environment or `.env`, never in this file.
