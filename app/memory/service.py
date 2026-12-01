@@ -34,7 +34,19 @@ LIMITS -- NOT cross-process safe:
   show it.
 - The DB status check inside the lock stays: it is what a cross-process lock will
   rely on.
-- Nothing here logs query or session text (only ids and counts).
+- Nothing here logs query or session text (only ids and counts). An unexpected
+  failure (DB error, embedding provider error) is logged as its exception CLASS plus
+  ids -- never str(exc) and never a traceback: a DB exception message carries the
+  bound parameters (= verbatim text) unless the engine hides them, and a provider
+  error may quote its input. See log_failure(); the router maps these to a generic
+  500/502 so nothing reaches the global handler's logger.exception either.
+- DELETE IS LOGICAL, NOT FORENSIC (not fixed in P1). After a 'deleted' response the
+  rows are gone from the live tables and the index files are unlinked, but the
+  verbatim text can still exist in PostgreSQL dead tuples until VACUUM reclaims the
+  pages, in WAL segments until they are recycled/archived, in DB backups and NAS
+  snapshots until their retention expires, and in freed disk blocks. A delete
+  guarantee stronger than "not reachable through the application" needs a retention
+  policy for all of these.
 """
 from __future__ import annotations
 
@@ -51,7 +63,7 @@ from app.db.models import (
     MEMORY_SOURCE_TYPES, MemoryChunkModel, MemoryClientModel, MemorySessionModel,
 )
 from app.memory.chunking import split_session
-from app.memory.embeddings import MemoryEmbedder
+from app.memory.embeddings import MemoryEmbedder, MemoryEmbeddingUnavailable
 from app.memory.index import MemoryIndexManager, normalise_vectors
 
 logger = logging.getLogger(__name__)
@@ -74,6 +86,39 @@ class EmptySession(Exception):
 
 class InvalidSourceType(ValueError):
     """source_type is not one of MEMORY_SOURCE_TYPES."""
+
+
+class EmbeddingFailed(Exception):
+    """The embedding provider raised. Carries only the original exception's class
+    name: its message may quote the client's text."""
+
+
+def log_failure(what: str, exc: BaseException, **ids: str) -> None:
+    """The ONLY way this package logs an unexpected exception: class name + ids.
+
+    Never str(exc), never exc_info -- a SQLAlchemy error's message includes the
+    statement's bound parameters, and an embedding provider's may include its input.
+    """
+    id_part = " ".join(f"{k}={v}" for k, v in ids.items())
+    logger.error("memory %s failed: %s %s", what, type(exc).__name__, id_part)
+
+
+async def _embed_documents(embedder: MemoryEmbedder, texts: list[str]):
+    try:
+        return await embedder.embeddings.aembed_documents(texts)
+    except MemoryEmbeddingUnavailable:
+        raise                       # our own message, no client text in it
+    except Exception as e:
+        raise EmbeddingFailed(type(e).__name__) from None
+
+
+async def _embed_query(embedder: MemoryEmbedder, text: str):
+    try:
+        return await embedder.embeddings.aembed_query(text)
+    except MemoryEmbeddingUnavailable:
+        raise
+    except Exception as e:
+        raise EmbeddingFailed(type(e).__name__) from None
 
 
 def new_id() -> str:
@@ -204,7 +249,7 @@ async def ingest_session(
     # (and no SQLite lock) is held while embedding.
     await db.commit()
 
-    vectors = normalise_vectors(await embedder.embeddings.aembed_documents([c.text for c in chunks]))
+    vectors = normalise_vectors(await _embed_documents(embedder, [c.text for c in chunks]))
     if _before_write is not None:
         await _before_write()
 
@@ -251,10 +296,10 @@ async def ingest_session(
         index.publish(client_id, new)
         try:
             await db.commit()
-        except Exception:
+        except Exception as e:
             # The index now holds chunks the DB does not: put the previous state back.
-            logger.exception("memory ingest commit failed for client %s; rolling back index",
-                             client_id)
+            log_failure("ingest commit (index rolled back)", e,
+                        client_id=client_id, session_id=session.session_id)
             await db.rollback()
             index.publish(client_id, old)
             raise
@@ -313,7 +358,7 @@ async def recall(
     ci = index.load(client_id, embedder.provider, embedder.model)
     if ci is None or not ci.rows:
         return []
-    qvec = normalise_vectors([await embedder.embeddings.aembed_query(query)])[0]
+    qvec = normalise_vectors([await _embed_query(embedder, query)])[0]
     # A vector hit with no positive similarity carries no signal; dropping it is what
     # lets a query that matches nothing come back empty instead of k arbitrary chunks.
     vec_hits = [(r, s) for r, s in ci.vector_search(np.asarray(qvec), fetch_k) if s > 0.0]
@@ -392,7 +437,12 @@ async def delete_client(
 ) -> dict:
     """'deleting' first, then index dir + cache + rows, then the 'deleted' tombstone.
     Resumable: a client left 'deleting' by an interrupted delete is finished.
-    Returns what remains (all zero on success)."""
+    Returns what remains (all zero on success).
+
+    NOTE (P1 limit, see module docstring): "all zero" is measured on the live tables
+    and the index dir. PostgreSQL dead tuples, WAL, DB backups and NAS snapshots may
+    still hold the verbatim text until VACUUM / WAL recycling / backup retention.
+    """
     await mark_deleting(db, client_id, user_id)
     async with index.lock(client_id):
         await get_owned_client(db, client_id, user_id)

@@ -14,10 +14,21 @@ token layer is). This router must never be added to frontend/nginx.conf.
 
 No LLM, no query expansion, no web search, no hosted rerank anywhere in P1.
 Nothing is written to chat_sessions / chat_messages.
+
+Errors: every route runs inside _MemoryRoute, which turns any exception that is not
+already an HTTP error into a generic 500 (502 for an embedding provider failure) and
+logs ONLY the exception class + client id. An exception escaping to the app's global
+handler would be logged with logger.exception, i.e. with its message, and a DB
+error's message holds the statement's parameters = the client's verbatim text.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import re
+from collections.abc import Callable
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -36,13 +47,44 @@ from app.memory.schemas import (
     SessionCreate, SessionDetail, SessionSummary,
 )
 
+_NOT_FOUND = "Client not found"
+_CLIENT_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _unexpected(exc: Exception, route_name: str, client_id: str | None) -> HTTPException:
+    """Map an unexpected exception to a generic HTTP error; log class + ids only."""
+    cid = client_id if client_id and _CLIENT_ID.match(client_id) else "-"
+    if isinstance(exc, svc.EmbeddingFailed):
+        svc.log_failure(f"{route_name} (embedding provider)", exc, client_id=cid)
+        return HTTPException(status_code=502, detail="Embedding provider error")
+    svc.log_failure(route_name, exc, client_id=cid)
+    return HTTPException(status_code=500, detail="Internal error in client memory")
+
+
+class _MemoryRoute(APIRoute):
+    """Wraps dependency resolution + handler: no raw exception leaves a /memory route."""
+
+    def get_route_handler(self) -> Callable:
+        handler = super().get_route_handler()
+        name = self.name
+
+        async def guarded(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except (HTTPException, RequestValidationError):
+                raise
+            except Exception as e:
+                # Module-global lookup at call time (tests swap it for a leak control).
+                raise _unexpected(e, name, request.path_params.get("client_id")) from None
+        return guarded
+
+
 router = APIRouter(
     prefix="/memory",
     tags=["Client memory"],
     dependencies=[Depends(require_client_memory_enabled)],
+    route_class=_MemoryRoute,
 )
-
-_NOT_FOUND = "Client not found"
 
 
 def _http(exc: Exception) -> HTTPException:
@@ -72,7 +114,12 @@ async def create_client(
     db: AsyncSession = Depends(get_db),
     current_user: str = Depends(get_current_user),
 ):
-    return _client_info(await svc.create_client(db, current_user, body.display_name))
+    c = await svc.create_client(db, current_user, body.display_name)
+    # Commit HERE, inside _MemoryRoute's guard. get_db's own commit runs in the
+    # dependency teardown, outside the guard, where a failure would reach the global
+    # handler's logger.exception. Every /memory write commits before returning.
+    await db.commit()
+    return _client_info(c)
 
 
 @router.get("/clients", response_model=list[ClientInfo])
@@ -91,7 +138,7 @@ async def get_client(
     try:
         return _client_info(await svc.get_owned_client(db, scope.client_id, scope.user_id))
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
 
 
 @router.post("/clients/{client_id}/sessions", response_model=SessionSummary, status_code=201)
@@ -117,7 +164,7 @@ async def add_session(
             chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap,
         )
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     return SessionSummary(session_id=session.session_id, occurred_at=session.occurred_at,
                           source=session.source, source_type=session.source_type,
                           char_count=len(session.text), chunk_count=n)
@@ -131,7 +178,7 @@ async def list_sessions(
     try:
         await svc.get_active_client(db, scope.client_id, scope.user_id)
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     counts = await svc.session_chunk_counts(db, scope.client_id)
     return [SessionSummary(session_id=s.session_id, occurred_at=s.occurred_at, source=s.source,
                            source_type=s.source_type, char_count=len(s.text), chunk_count=counts.get(s.session_id, 0))
@@ -147,7 +194,7 @@ async def get_session(
     try:
         await svc.get_active_client(db, scope.client_id, scope.user_id)
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     s = await svc.get_session(db, scope.client_id, session_id)
     if s is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -167,7 +214,7 @@ async def full_text(
     try:
         await svc.get_active_client(db, scope.client_id, scope.user_id)
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     return FullTextResponse(**await svc.full_text(db, scope.client_id))
 
 
@@ -189,7 +236,7 @@ async def recall(
             rerank_provider=settings.client_memory_rerank_provider,
         )
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     return RecallResponse(client_id=scope.client_id, query=body.query,
                           results=[RecallHit(**h) for h in hits])
 
@@ -203,7 +250,7 @@ async def delete_client(
     try:
         rem = await svc.delete_client(db, index, scope.client_id, scope.user_id)
     except Exception as e:
-        raise _http(e)
+        raise _http(e) from None
     if not svc.all_zero(rem):
         # Something survived. Report it rather than claim success; the client stays
         # 'deleting' and DELETE can be retried.
