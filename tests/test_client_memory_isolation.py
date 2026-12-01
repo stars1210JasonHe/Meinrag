@@ -277,7 +277,8 @@ def test_only_the_memory_router_and_main_import_the_memory_package():
 
 
 def test_memory_tables_and_index_are_referenced_only_inside_the_module():
-    needles = ("MemoryClientModel", "MemorySessionModel", "MemoryChunkModel", "memory_index")
+    needles = ("MemoryClientModel", "MemorySessionModel", "MemoryChunkModel", "memory_index",
+               "MemoryTokenModel", "MemoryTokenClientModel")
     allowed = {"app/db/models.py", "app/main.py", "app/dependencies.py", "app/routers/memory.py"}
     offenders, seen = {}, set()
     for py in (REPO / "app").rglob("*.py"):

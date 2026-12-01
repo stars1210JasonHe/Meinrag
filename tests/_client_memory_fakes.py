@@ -121,6 +121,10 @@ def make_app(tmp_path: Path, *, client_memory_enabled: bool = True, db_engine=No
         client_memory_enabled=client_memory_enabled,
         client_memory_vectorstore_dir=mem_dir,
         client_memory_index_cache_size=8,
+        # Pre-token behaviour (X-User-Id owner check only), which these helpers were
+        # written for. The setting's DEFAULT is True; tests/test_client_memory_tokens.py
+        # turns it on and checks the default.
+        client_memory_require_token=False,
     )
     kw.update(overrides)
     settings = Settings(**kw)
