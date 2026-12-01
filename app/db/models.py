@@ -240,3 +240,91 @@ class ChunkEdgeModel(Base):
         Index("ix_edges_target", "target_doc_id", "target_chunk_index"),
         Index("ix_edges_relation", "relation"),
     )
+
+
+# ─── Client memory (/memory) ─────────────────────────────────────────────────
+# A lawyer's per-client store of verbatim meeting transcripts. Deliberately NOT
+# linked to documents / chunk_edges / chat_* : no existing route reads these
+# tables, and the per-client vector indexes live outside the main and summary
+# FAISS directories (see app/memory/index.py).
+
+
+class MemoryClientModel(Base):
+    __tablename__ = "memory_clients"
+
+    client_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(
+        String(50),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 'active' | 'deleting' | 'deleted'. 'deleting' is written and committed BEFORE any
+    # data is removed, so an interrupted delete is visible and can be resumed. When the
+    # delete finishes the row is KEPT as a permanent tombstone ('deleted', display_name
+    # scrubbed): every writer re-reads this row under a row lock in its own write
+    # transaction, so a late write finds 'deleted' instead of finding nothing.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'deleting', 'deleted')",
+                        name="ck_memory_client_status"),
+        Index("ix_memory_clients_owner", "owner_user_id"),
+    )
+
+
+class MemorySessionModel(Base):
+    """One meeting. `text` is the full verbatim transcript and is never trimmed."""
+    __tablename__ = "memory_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        Index("ix_memory_sessions_client", "client_id", "occurred_at"),
+    )
+
+
+class MemoryChunkModel(Base):
+    """A slice of one session: text == session.text[start_char:end_char], always."""
+    __tablename__ = "memory_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The turn's speaker label when the session has "Speaker: ..." turns, else NULL.
+    # Kept per chunk because a long turn split by chunk_size loses its label in the
+    # second and later pieces.
+    speaker: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        Index("ix_memory_chunks_client", "client_id"),
+        Index("ix_memory_chunks_session", "session_id", "chunk_index"),
+    )
