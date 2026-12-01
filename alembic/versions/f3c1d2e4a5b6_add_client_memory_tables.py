@@ -34,7 +34,7 @@ def upgrade() -> None:
         sa.Column(
             "owner_user_id",
             sa.String(length=50),
-            sa.ForeignKey("users.user_id", ondelete="CASCADE"),
+            sa.ForeignKey("users.user_id", ondelete="RESTRICT"),
             nullable=False,
         ),
         sa.Column("status", sa.String(length=16), nullable=False),

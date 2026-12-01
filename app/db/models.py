@@ -256,7 +256,10 @@ class MemoryClientModel(Base):
     display_name: Mapped[str] = mapped_column(String(200), nullable=False)
     owner_user_id: Mapped[str] = mapped_column(
         String(50),
-        ForeignKey("users.user_id", ondelete="CASCADE"),
+        # RESTRICT, not CASCADE: a cascade would remove these rows but leave the
+        # per-client index dirs (verbatim text) on disk. A user who owns clients cannot
+        # be deleted until each client has gone through DELETE /memory/clients/{id}.
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
         nullable=False,
     )
     # 'active' | 'deleting' | 'deleted'. 'deleting' is written and committed BEFORE any
