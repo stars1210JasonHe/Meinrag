@@ -20,7 +20,7 @@ from langchain_community.document_loaders import UnstructuredExcelLoader
 from langchain_community.document_loaders import UnstructuredPowerPointLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from app.config import Settings, ParseMode
+from app.config import Settings, ParseMode, table_chunk_cap
 
 logger = logging.getLogger(__name__)
 
@@ -271,11 +271,13 @@ class DocumentProcessor:
                         if page_table_idx < len(bboxes["tables"]):
                             bbox = json.dumps(bboxes["tables"][page_table_idx])
                         page_table_idx += 1
-                        table_parts = self._split_large_table(content, self._settings.chunk_size * 3)
-                        for part in table_parts:
+                        table_parts = self._split_large_table(content, table_chunk_cap(self._settings))
+                        for k, part in enumerate(table_parts, 1):
                             meta = {**base_meta, "chunk_type": "table"}
                             if bbox:
                                 meta["bbox"] = bbox
+                            if len(table_parts) > 1:
+                                meta["table_part"] = f"{k}/{len(table_parts)}"
                             d = Document(page_content=part, metadata=meta)
                             all_chunks.append(d)
                             table_count += 1
@@ -510,11 +512,13 @@ class DocumentProcessor:
                     if page_table_idx < len(bboxes["tables"]):
                         bbox = json.dumps(bboxes["tables"][page_table_idx])
                     page_table_idx += 1
-                    table_parts = self._split_large_table(content, self._settings.chunk_size * 3)
-                    for part in table_parts:
+                    table_parts = self._split_large_table(content, table_chunk_cap(self._settings))
+                    for k, part in enumerate(table_parts, 1):
                         meta = {**page.metadata, "chunk_type": "table"}
                         if bbox:
                             meta["bbox"] = bbox
+                        if len(table_parts) > 1:
+                            meta["table_part"] = f"{k}/{len(table_parts)}"
                         doc = Document(page_content=part, metadata=meta)
                         all_chunks.append(doc)
                         table_count += 1
@@ -656,35 +660,12 @@ class DocumentProcessor:
 
     @staticmethod
     def _split_large_table(table_content: str, max_size: int) -> list[str]:
-        """Split a large table into parts, preserving the header row in each."""
-        if len(table_content) <= max_size:
-            return [table_content]
+        """Split a large table into parts of at most max_size chars, header repeated.
 
-        lines = table_content.split("\n")
-        if len(lines) < 3:
-            return [table_content]
-
-        header_lines = lines[:2]
-        header = "\n".join(header_lines)
-        data_lines = lines[2:]
-
-        parts: list[str] = []
-        current_part_lines: list[str] = list(header_lines)
-        current_size = len(header)
-
-        for data_line in data_lines:
-            line_size = len(data_line) + 1
-            if current_size + line_size > max_size and len(current_part_lines) > 2:
-                parts.append("\n".join(current_part_lines))
-                current_part_lines = list(header_lines)
-                current_size = len(header)
-            current_part_lines.append(data_line)
-            current_size += line_size
-
-        if len(current_part_lines) > 2:
-            parts.append("\n".join(current_part_lines))
-
-        return parts if parts else [table_content]
+        Delegates to chunk_utils.split_table_markdown (shared with the docling path).
+        """
+        from app.services.chunk_utils import split_table_markdown
+        return split_table_markdown(table_content, max_size)
 
     @staticmethod
     def _save_image_from_content(

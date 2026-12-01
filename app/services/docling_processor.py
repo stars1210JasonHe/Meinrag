@@ -9,7 +9,7 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 
-from app.config import Settings
+from app.config import Settings, table_chunk_cap
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +19,8 @@ from app.rag.prompts import LABEL_EXTRACT_PROMPT
 # ── Chunk quality helpers (shared with document_processor) ───────────────
 from app.services.chunk_utils import (
     is_garbage_table as _is_garbage_table,
+    split_table_markdown as _split_table_markdown,
+    normalize_table_padding as _normalize_table_padding,
     deduplicate_chunks as _deduplicate_chunks,
     tag_reference_chunks as _tag_reference_chunks,
     enrich_section_metadata as _enrich_section_metadata,
@@ -419,9 +421,17 @@ async def process(
                 md = element.export_to_markdown(doc=doc)
             except Exception:
                 md = element.text if hasattr(element, "text") else ""
+            if md:
+                md = _normalize_table_padding(md)
             if md and md.strip() and not _is_garbage_table(md):
-                chunk = _make_table_chunk(md, page, source_name, bbox)
-                all_chunks.append(chunk)
+                # Cap table chunks like the enhanced/vision paths do. Uncapped, a docx table
+                # became one 171,396-char chunk that the MCP could not return (2026-12-01).
+                parts = _split_table_markdown(md, table_chunk_cap(settings))
+                for k, part in enumerate(parts, 1):
+                    chunk = _make_table_chunk(part, page, source_name, bbox)
+                    if len(parts) > 1:
+                        chunk.metadata["table_part"] = f"{k}/{len(parts)}"
+                    all_chunks.append(chunk)
 
         elif isinstance(element, PictureItem):
             caption = ""
