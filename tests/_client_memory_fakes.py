@@ -75,10 +75,11 @@ class RecordingLLM(BaseChatModel):
         return self._generate(messages)
 
 
-def make_app(tmp_path: Path, *, client_memory_enabled: bool = True, **overrides):
+def make_app(tmp_path: Path, *, client_memory_enabled: bool = True, db_engine=None, **overrides):
     """create_app() with a real main FAISS, a real per-client memory index, sqlite,
     HashEmbeddings and RecordingLLM. Returns (app, ctx); ctx is filled at startup
     with: llm, embeddings, vector_store, memory_index, session_factory, main_added.
+    db_engine: use this async engine instead of a plain in-memory one.
     """
     from app.config import Settings
     from app.db.models import Base, UserModel
@@ -90,12 +91,13 @@ def make_app(tmp_path: Path, *, client_memory_enabled: bool = True, **overrides)
     upload_dir, vs_dir, mem_dir = tmp_path / "uploads", tmp_path / "vs", tmp_path / "vectorstore_memory"
     upload_dir.mkdir(exist_ok=True)
     vs_dir.mkdir(exist_ok=True)
-    engine = create_async_engine("sqlite+aiosqlite://", connect_args={"check_same_thread": False},
-                                 poolclass=StaticPool)
+    engine = db_engine or create_async_engine("sqlite+aiosqlite://",
+                                              connect_args={"check_same_thread": False},
+                                              poolclass=StaticPool)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     emb = HashEmbeddings()
     llm = RecordingLLM(prompts=[])
-    ctx: dict = {"llm": llm, "embeddings": emb, "session_factory": session_factory,
+    ctx: dict = {"engine": engine, "llm": llm, "embeddings": emb, "session_factory": session_factory,
                  "main_added": [], "mem_dir": mem_dir}
 
     kw = dict(
