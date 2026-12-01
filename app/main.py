@@ -77,6 +77,17 @@ async def lifespan(app: FastAPI):
     app.state.llm = llm
     app.state.embeddings = embeddings
 
+    # Client memory (/memory): its own per-client indexes, outside the main and
+    # summary FAISS trees. Never placed where get_vector_store/get_summary_store look.
+    if settings.client_memory_enabled:
+        from app.memory.index import MemoryIndexManager
+        app.state.memory_index = MemoryIndexManager(
+            settings.client_memory_vectorstore_dir, settings.client_memory_index_cache_size)
+        logger.info("Client memory enabled | dir=%s | index cache=%d",
+                    settings.client_memory_vectorstore_dir, settings.client_memory_index_cache_size)
+    else:
+        app.state.memory_index = None
+
     # ─── Anonymization plugin (optional, default off) ─────────────
     if settings.anonymization_enabled:
         # Key presence is enforced by Settings._validate_anonymization_key
@@ -166,13 +177,16 @@ def create_app() -> FastAPI:
             content={"detail": "Internal server error. Check server logs."},
         )
 
-    from app.routers import documents, query, health, users, sessions, graph
+    from app.routers import documents, query, health, users, sessions, graph, memory
     app.include_router(health.router, tags=["Health"])
     app.include_router(users.router, prefix="/users", tags=["Users"])
     app.include_router(documents.router, prefix="/documents", tags=["Documents"])
     app.include_router(query.router, tags=["Query"])
     app.include_router(sessions.router, tags=["Sessions"])
     app.include_router(graph.router)
+    # Always registered; every route 404s unless CLIENT_MEMORY_ENABLED (router-level
+    # dependency), decided per request from the same Settings the handlers use.
+    app.include_router(memory.router)
 
     return app
 

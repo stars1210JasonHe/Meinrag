@@ -12,7 +12,7 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
-from app.db.models import Base, AnonymizationMappingModel
+from app.db.models import Base, AnonymizationMappingModel, DocumentModel, UserModel
 
 
 @pytest.fixture
@@ -31,6 +31,12 @@ def app_with_anon_off_but_data(monkeypatch, tmp_path):
             await conn.run_sync(Base.metadata.create_all)
         async_session = async_sessionmaker(engine, expire_on_commit=False)
         async with async_session() as session:
+            # Parent rows first: mappings -> documents -> users are real FKs, enforced
+            # in tests since 2026-12-01 (conftest) as on PostgreSQL.
+            session.add(UserModel(user_id="admin", display_name="Admin"))
+            session.add(DocumentModel(doc_id="doc_seed_001", filename="seed.txt",
+                                      file_type="txt", user_id="admin"))
+            await session.flush()
             key = Fernet.generate_key()
             fernet = Fernet(key)
             row = AnonymizationMappingModel(

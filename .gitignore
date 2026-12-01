@@ -18,6 +18,7 @@ Thumbs.db
 data/uploads/
 data/vectorstore/
 data/vectorstore_summary/
+data/vectorstore_memory/
 data/mindmaps/
 data/metadata.json
 data/users.json

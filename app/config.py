@@ -306,6 +306,42 @@ class Settings(BaseSettings):
     memory_max_messages: int = 20
     memory_session_ttl: int = 2592000  # 30 days — safety floor; chat history is persistent
 
+    # ─── Client memory (per-client verbatim session store, /memory) ──────────
+    # NOT the chat memory above (memory_max_messages / memory_session_ttl): that is
+    # per-chat history. This is a lawyer's per-client store of verbatim meeting
+    # transcripts. Off by default: when False every /memory endpoint answers 404,
+    # exactly as if the router did not exist.
+    client_memory_enabled: bool = False
+    # Root of the per-client indexes: <dir>/<client_id>/index/{index.faiss,chunks.json,meta.json}.
+    # None = sibling of vectorstore_dir named "vectorstore_memory" (resolved below).
+    # Must never be, or sit inside, the main or summary vectorstore dir (validated).
+    client_memory_vectorstore_dir: Path | None = None
+    # How many per-client indexes stay loaded (LRU). Each is small, but a 2-core
+    # ~10 GB NAS cannot keep every client resident once there are many.
+    client_memory_index_cache_size: int = Field(16, ge=1)
+    # Per-arm candidate pool for /memory recall before reciprocal rank fusion.
+    client_memory_recall_fetch_k: int = Field(50, ge=1)
+    # Upper bound on one session's verbatim text (characters). Every chunk of it is
+    # sent to the embedding API, so this is also a per-request cost ceiling.
+    client_memory_max_session_chars: int = Field(500_000, ge=1)
+    # Who embeds client words. "openai" = the app's own embeddings object (the same
+    # provider as the document library); "local" = a sentence-transformers model on
+    # this host, named by client_memory_embedding_model (package imported lazily; it
+    # is not a dependency of the default install). Changing either value makes every
+    # existing client index refuse to load until rebuilt (provider+model are recorded).
+    client_memory_embedding_provider: Literal["openai", "local"] = "openai"
+    client_memory_embedding_model: str = ""
+    # local only: refuse to download a model missing from the local cache.
+    client_memory_embedding_local_files_only: bool = True
+    # Reranker for /memory recall. Only "none" exists in P1 and any other value is refused
+    # at startup. Independent of RERANK_PROVIDER on purpose: the app-wide reranker is a
+    # hosted service in production and would receive the client's verbatim words.
+    client_memory_rerank_provider: str = "none"
+    # Every /memory route requires `Authorization: Bearer <token>` (design §6: the
+    # isolation boundary). Tokens are issued with `python -m app.memory.tokens`.
+    # False = the pre-token behaviour (X-User-Id owner check only); tests use it.
+    client_memory_require_token: bool = True
+
     # Web search fallback
     web_search_enabled: bool = True
     web_search_max_results: int = 9
@@ -379,6 +415,32 @@ class Settings(BaseSettings):
     def _apply_rerank_provider_override(self):
         if self.rerank_provider_override:
             self.rerank_provider = RerankProvider(self.rerank_provider_override)
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_memory_vectorstore_dir(self):
+        """Default the client-memory index root to a sibling of vectorstore_dir and
+        refuse a location that overlaps the main or summary index: those directories
+        are swept and swapped by FAISSStoreManager, and memory vectors must never sit
+        where a main-index code path could pick them up.
+        """
+        if self.client_memory_rerank_provider != "none":
+            raise ValueError(
+                f"CLIENT_MEMORY_RERANK_PROVIDER={self.client_memory_rerank_provider!r} is not "
+                "implemented; only 'none' is available for client memory.")
+        if self.client_memory_embedding_provider == "local" and not self.client_memory_embedding_model:
+            raise ValueError("CLIENT_MEMORY_EMBEDDING_PROVIDER=local requires "
+                             "CLIENT_MEMORY_EMBEDDING_MODEL (a sentence-transformers model name).")
+        if self.client_memory_vectorstore_dir is None:
+            self.client_memory_vectorstore_dir = Path(self.vectorstore_dir).parent / "vectorstore_memory"
+        mem = Path(self.client_memory_vectorstore_dir).resolve()
+        main = Path(self.vectorstore_dir).resolve()
+        summary = (Path(self.vectorstore_dir).parent / "vectorstore_summary").resolve()
+        for other, name in ((main, "vectorstore_dir"), (summary, "the summary vectorstore dir")):
+            if mem == other or other in mem.parents or mem in other.parents:
+                raise ValueError(
+                    f"CLIENT_MEMORY_VECTORSTORE_DIR ({mem}) overlaps {name} ({other}); "
+                    "client memory indexes must live in a separate directory tree.")
         return self
 
     @model_validator(mode="after")

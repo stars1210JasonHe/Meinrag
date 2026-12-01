@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +72,120 @@ async def get_current_user(
     user_id = x_user_id if x_user_id else settings.default_user
     await user_registry.ensure_exists(user_id, user_id.capitalize())
     return user_id
+
+
+def require_client_memory_enabled(settings: Settings = Depends(get_settings)) -> None:
+    """Gate for every /memory route: 404 when CLIENT_MEMORY_ENABLED is off, the same answer
+    as for a path that does not exist, so a disabled deployment exposes nothing."""
+    from fastapi import HTTPException
+
+    if getattr(settings, "client_memory_enabled", False) is not True:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+def get_client_memory_index(request: Request):
+    """The per-client memory index manager (app/memory/index.py). Deliberately not a
+    VectorStoreManager and never returned by get_vector_store / get_summary_store."""
+    from fastapi import HTTPException
+
+    index = getattr(request.app.state, "memory_index", None)
+    if index is None:
+        raise HTTPException(status_code=503, detail="Client memory index is not initialised")
+    return index
+
+
+@dataclass(frozen=True)
+class MemoryPrincipal:
+    """Who is calling /memory.
+
+    token_id is None only when CLIENT_MEMORY_REQUIRE_TOKEN=false; user_id is then
+    X-User-Id. With a token, user_id is the TOKEN's owner and X-User-Id has no effect.
+    allowed_client_ids is the token's client set (None = no token, no set).
+    """
+    user_id: str
+    token_id: str | None
+    allowed_client_ids: frozenset[str] | None
+
+
+_UNAUTHORIZED = "Unauthorized"
+
+
+def _unauthorized():
+    from fastapi import HTTPException
+
+    # One body for missing, malformed, unknown and revoked: the caller learns nothing.
+    return HTTPException(status_code=401, detail=_UNAUTHORIZED,
+                         headers={"WWW-Authenticate": "Bearer"})
+
+
+async def get_memory_principal(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> MemoryPrincipal:
+    """Authenticate a /memory request (router-level dependency, after the enabled gate).
+
+    CLIENT_MEMORY_REQUIRE_TOKEN=true (default): `Authorization: Bearer <token>` is
+    required; the token is looked up by sha256 (the raw value is never stored or
+    logged) and must not be revoked. X-User-Id is read but ignored -- the token's
+    owner is the user, so a spoofed header changes nothing.
+    """
+    from sqlalchemy import select
+    from app.db.models import MemoryTokenClientModel, MemoryTokenModel
+
+    if not settings.client_memory_require_token:
+        user_id = x_user_id if x_user_id else settings.default_user
+        await UserRepository(db).ensure_exists(user_id, user_id.capitalize())
+        return MemoryPrincipal(user_id=user_id, token_id=None, allowed_client_ids=None)
+
+    scheme, _, raw = (authorization or "").partition(" ")
+    raw = raw.strip()
+    if scheme.lower() != "bearer" or not raw:
+        raise _unauthorized()
+    token = (await db.execute(
+        select(MemoryTokenModel).where(MemoryTokenModel.token_hash == MemoryTokenModel.hash_raw(raw))
+    )).scalar_one_or_none()
+    if token is None or token.revoked_at is not None:
+        raise _unauthorized()
+    allowed = frozenset((await db.execute(
+        select(MemoryTokenClientModel.client_id)
+        .where(MemoryTokenClientModel.token_id == token.token_id)
+    )).scalars())
+    return MemoryPrincipal(user_id=token.owner_user_id, token_id=token.token_id,
+                           allowed_client_ids=allowed)
+
+
+@dataclass(frozen=True)
+class ClientScope:
+    """Which client a /memory request acts on, as which user, under which token."""
+    client_id: str
+    user_id: str
+    token_id: str | None = None
+    allowed_client_ids: frozenset[str] | None = None
+
+
+async def resolve_client_scope(
+    client_id: str,
+    principal: MemoryPrincipal = Depends(get_memory_principal),
+) -> ClientScope:
+    """THE seam for client pinning. Every per-client /memory route takes its client_id
+    from here, never from the path directly.
+
+    With a token (the isolation boundary, design §6): a client_id outside the token's
+    allowed set is 404 with the same body as a client that does not exist. The owner
+    check in app.memory.service (user_id = the token's owner) still runs after this,
+    as an auxiliary check. Without a token (CLIENT_MEMORY_REQUIRE_TOKEN=false) only
+    that owner check applies, on the caller-supplied X-User-Id.
+    """
+    from fastapi import HTTPException
+
+    if principal.allowed_client_ids is not None and client_id not in principal.allowed_client_ids:
+        raise HTTPException(status_code=404, detail="Client not found")
+    return ClientScope(client_id=client_id, user_id=principal.user_id,
+                       token_id=principal.token_id,
+                       allowed_client_ids=principal.allowed_client_ids)
 
 
 async def get_edge_repository(db: AsyncSession = Depends(get_db)) -> EdgeRepository:

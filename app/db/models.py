@@ -240,3 +240,154 @@ class ChunkEdgeModel(Base):
         Index("ix_edges_target", "target_doc_id", "target_chunk_index"),
         Index("ix_edges_relation", "relation"),
     )
+
+
+# ─── Client memory (/memory) ─────────────────────────────────────────────────
+# A lawyer's per-client store of verbatim meeting transcripts. Deliberately NOT
+# linked to documents / chunk_edges / chat_* : no existing route reads these
+# tables, and the per-client vector indexes live outside the main and summary
+# FAISS directories (see app/memory/index.py).
+
+
+class MemoryClientModel(Base):
+    __tablename__ = "memory_clients"
+
+    client_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(
+        String(50),
+        # RESTRICT, not CASCADE: a cascade would remove these rows but leave the
+        # per-client index dirs (verbatim text) on disk. A user who owns clients cannot
+        # be deleted until each client has gone through DELETE /memory/clients/{id}.
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    # 'active' | 'deleting' | 'deleted'. 'deleting' is written and committed BEFORE any
+    # data is removed, so an interrupted delete is visible and can be resumed. When the
+    # delete finishes the row is KEPT as a permanent tombstone ('deleted', display_name
+    # scrubbed): every writer re-reads this row inside the per-client write lock just
+    # before writing, so a late write finds 'deleted' instead of finding nothing.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'deleting', 'deleted')",
+                        name="ck_memory_client_status"),
+        Index("ix_memory_clients_owner", "owner_user_id"),
+    )
+
+
+# Whose words a session holds. Later quote provenance (P2) must never label text as a
+# client statement unless its session is 'client_conversation'.
+MEMORY_SOURCE_TYPES = ("client_conversation", "lawyer_message", "assistant_reply", "manual_note")
+
+
+class MemorySessionModel(Base):
+    """One meeting/note. `text` is the full verbatim text and is never trimmed."""
+    __tablename__ = "memory_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        Index("ix_memory_sessions_client", "client_id", "occurred_at"),
+        CheckConstraint(
+            "source_type IN ('client_conversation', 'lawyer_message', 'assistant_reply', 'manual_note')",
+            name="ck_memory_session_source_type"),
+    )
+
+
+class MemoryChunkModel(Base):
+    """A slice of one session: text == session.text[start_char:end_char], always."""
+    __tablename__ = "memory_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_char: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The turn's speaker label when the session has "Speaker: ..." turns, else NULL.
+    # Kept per chunk because a long turn split by chunk_size loses its label in the
+    # second and later pieces.
+    speaker: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        Index("ix_memory_chunks_client", "client_id"),
+        Index("ix_memory_chunks_session", "session_id", "chunk_index"),
+    )
+
+
+class MemoryTokenModel(Base):
+    """A bearer token for /memory (design §6): the isolation boundary.
+
+    Only sha256(raw token) is stored. The raw token is shown once by
+    `python -m app.memory.tokens issue` and exists nowhere else. No HTTP route
+    creates, lists or revokes tokens.
+    """
+    __tablename__ = "memory_tokens"
+
+    token_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    label: Mapped[str] = mapped_column(String(200), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(
+        String(50),
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @staticmethod
+    def hash_raw(raw: str) -> str:
+        """The one definition of how a raw token is stored and looked up."""
+        import hashlib
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class MemoryTokenClientModel(Base):
+    """Which clients a token may reach. A client outside its token's set answers 404."""
+    __tablename__ = "memory_token_clients"
+
+    token_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_tokens.token_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    client_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("memory_clients.client_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+
+    __table_args__ = (
+        Index("ix_memory_token_clients_client", "client_id"),
+    )
