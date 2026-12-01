@@ -1,9 +1,9 @@
 """SQLAlchemy ORM models for MEINRAG."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     String, Text, Integer, Float, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, Index, JSON,
-    LargeBinary,
+    LargeBinary, Boolean, Date,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -390,4 +390,151 @@ class MemoryTokenClientModel(Base):
 
     __table_args__ = (
         Index("ix_memory_token_clients_client", "client_id"),
+    )
+
+
+# ─── Client memory P2: facts, entities, supersession links ───────────────────
+# Design v0.5 §3 "P2 才建". Every fact carries a verbatim quote whose offsets index
+# its session's text: session.text[quote_start:quote_end] == quote (checked at write
+# AND again at read; app/memory/extraction.py). Deleting a client removes all of
+# these rows and the fact index (app/memory/service.py delete_client).
+
+MEMORY_FACT_TYPES = ("client_statement", "lawyer_opinion", "deadline_todo", "document")
+# 'active' / 'superseded' for every type; 'open' / 'done' only for deadline_todo.
+MEMORY_FACT_STATUSES = ("active", "open", "done", "superseded")
+MEMORY_SPEAKER_ROLES = ("client", "lawyer", "assistant", "unknown")
+
+
+class MemoryFactModel(Base):
+    __tablename__ = "memory_facts"
+
+    fact_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_sessions.session_id", ondelete="CASCADE"), nullable=False)
+    fact_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # The turn label the quote sits in (verbatim), or NULL when the session has no turns.
+    speaker: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    speaker_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    # When the statement was MADE: always the session's occurred_at (never model output).
+    stated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # What the statement is ABOUT (model output, unverified; display/ordering only).
+    event_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # deadline_todo only.
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    subject: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    subject_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # True: a newer statement on the same subject (same type, same speaker role)
+    # replaces this one. False: statements on the subject can all hold together.
+    exclusive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    quote: Mapped[str] = mapped_column(Text, nullable=False)
+    quote_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    quote_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    extractor_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    extractor_model: Mapped[str] = mapped_column(String(100), nullable=False)
+    extractor_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        CheckConstraint(
+            "fact_type IN ('client_statement', 'lawyer_opinion', 'deadline_todo', 'document')",
+            name="ck_memory_fact_type"),
+        CheckConstraint("status IN ('active', 'open', 'done', 'superseded')",
+                        name="ck_memory_fact_status"),
+        CheckConstraint("speaker_role IN ('client', 'lawyer', 'assistant', 'unknown')",
+                        name="ck_memory_fact_speaker_role"),
+        CheckConstraint("quote_end > quote_start AND quote_start >= 0",
+                        name="ck_memory_fact_quote_span"),
+        Index("ix_memory_facts_client", "client_id", "stated_at"),
+        Index("ix_memory_facts_session", "session_id"),
+    )
+
+
+class MemoryEntityModel(Base):
+    """A named thing mentioned by a client's facts. One row per (client, name_key)."""
+    __tablename__ = "memory_entities"
+
+    entity_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    aliases: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("client_id", "name_key", name="uq_memory_entity_name"),
+    )
+
+
+class MemoryFactEntityModel(Base):
+    """fact -> entity, with where the entity is written in the fact's session."""
+    __tablename__ = "memory_fact_entities"
+
+    fact_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_facts.fact_id", ondelete="CASCADE"), primary_key=True)
+    entity_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_entities.entity_id", ondelete="CASCADE"), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), nullable=False)
+    mention_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    mention_end: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (
+        Index("ix_memory_fact_entities_entity", "entity_id"),
+        Index("ix_memory_fact_entities_client", "client_id"),
+    )
+
+
+class MemoryLinkModel(Base):
+    """from_fact supersedes to_fact. The only relation kept (design v0.5 §3)."""
+    __tablename__ = "memory_links"
+
+    link_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), nullable=False)
+    from_fact_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_facts.fact_id", ondelete="CASCADE"), nullable=False)
+    to_fact_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_facts.fact_id", ondelete="CASCADE"), nullable=False)
+    relation: Mapped[str] = mapped_column(String(16), nullable=False, default="supersedes")
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        CheckConstraint("relation IN ('supersedes')", name="ck_memory_link_relation"),
+        CheckConstraint("from_fact_id <> to_fact_id", name="ck_memory_link_not_self"),
+        UniqueConstraint("from_fact_id", "to_fact_id", "relation", name="uq_memory_link"),
+        Index("ix_memory_links_client", "client_id"),
+    )
+
+
+class MemoryExtractionRunModel(Base):
+    """The last extraction of one session: counts only, never text. Holds how many
+    candidates the quote check (and the other checks) dropped, per reason."""
+    __tablename__ = "memory_extraction_runs"
+
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_sessions.session_id", ondelete="CASCADE"),
+        nullable=False, unique=True)
+    extractor_provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    extractor_model: Mapped[str] = mapped_column(String(100), nullable=False)
+    extractor_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    candidates: Mapped[int] = mapped_column(Integer, nullable=False)
+    kept: Mapped[int] = mapped_column(Integer, nullable=False)
+    dropped: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_memory_extraction_runs_client", "client_id"),
     )

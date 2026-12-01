@@ -1,0 +1,516 @@
+"""Client memory P2: extraction write path, fact reads (facts, timeline, open items,
+graph) and recall arm C. Rules (quote check, attribution, supersession) live in
+app/memory/extraction.py; this module does the I/O around them.
+
+WRITE PATH (extract_sessions), same shape as ingest (service.py):
+  read the sessions -> COMMIT (no DB transaction held across remote calls)
+  -> extractor call per session + quote check + attribution  (remote, outside the lock)
+  -> embed the kept facts' text                              (remote, outside the lock)
+  -> [client_write_lock: in-process + PostgreSQL advisory]
+       re-read client status == 'active' (+ tombstone), else refuse
+       replace the facts of exactly these sessions (facts, fact-entities, runs)
+       drop orphan entities; recompute ALL of the client's supersedes links
+       rebuild + publish the fact index; COMMIT (releases the advisory lock)
+  An index publish that is followed by a failed commit is rolled back to the old index.
+
+Idempotent: extracting a session replaces that session's facts; the supersession plan
+is recomputed from all facts, so the same sessions give the same links whatever the
+order they were added or extracted in.
+
+Nothing here logs fact text, quotes, subjects or entity names: only ids and counts.
+"""
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable
+
+import numpy as np
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    MemoryChunkModel, MemoryClientModel, MemoryEntityModel, MemoryExtractionRunModel,
+    MemoryFactEntityModel, MemoryFactModel, MemoryLinkModel, MemorySessionModel,
+)
+from app.memory import service as svc
+from app.memory.embeddings import MemoryEmbedder
+from app.memory.extraction import (
+    QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor, FactRef,
+    SessionInput, ValidationReport, _ts, base_status, normalise_key, plan_supersession,
+    quote_still_valid, turn_spans, validate_candidates,
+)
+from app.memory.index import MemoryIndexManager, normalise_vectors
+from app.memory.locking import client_write_lock
+
+logger = logging.getLogger(__name__)
+
+FACTS = "facts"     # the fact index's sub-directory (MemoryIndexManager sub=)
+
+
+# ─── extraction ──────────────────────────────────────────────────────────────
+async def _run_extractor(extractor: FactExtractor, s: SessionInput) -> ExtractionOutput:
+    try:
+        return await extractor.extract(s)
+    except Exception as e:
+        raise ExtractionFailed(type(e).__name__) from None
+
+
+async def _known_subjects(db: AsyncSession, client_id: str) -> list[str]:
+    rows = await db.execute(
+        select(MemoryFactModel.subject).where(MemoryFactModel.client_id == client_id,
+                                              MemoryFactModel.subject.is_not(None)).distinct())
+    return sorted({r for (r,) in rows if r})
+
+
+def _session_input(s: MemorySessionModel, known: list[str]) -> SessionInput:
+    return SessionInput(session_id=s.session_id, text=s.text, source_type=s.source_type,
+                        occurred_at=s.occurred_at, turns=turn_spans(s.text),
+                        known_subjects=tuple(known))
+
+
+async def extract_sessions(
+    db: AsyncSession,
+    index: MemoryIndexManager,
+    embedder: MemoryEmbedder,
+    extractor: FactExtractor,
+    *,
+    client_id: str,
+    user_id: str,
+    session_ids: list[str] | None,
+    min_quote_chars: int,
+    max_chars: int,
+    lawyer_labels: list[str],
+    assistant_labels: list[str],
+    _inside_lock: Callable[[], Awaitable[None]] | None = None,
+) -> dict:
+    """(Re)extract the given sessions (None = all of the client's). Returns a report of
+    counts. Raises ClientNotFound / ClientDeleting / ExtractionFailed / EmbeddingFailed."""
+    await svc.get_active_client(db, client_id, user_id)
+    sessions = await svc.list_sessions(db, client_id)
+    if session_ids is not None:
+        wanted = set(session_ids)
+        sessions = [s for s in sessions if s.session_id in wanted]
+    known = await _known_subjects(db, client_id)
+    index.load(client_id, embedder.provider, embedder.model, sub=FACTS)   # mismatch -> fail early
+    await db.commit()
+
+    results: list[tuple[MemorySessionModel, ValidationReport]] = []
+    for s in sessions:
+        if len(s.text) > max_chars:
+            rep = ValidationReport(candidates=0)
+            rep.dropped["session_too_long"] += 1
+        else:
+            out = await _run_extractor(extractor, _session_input(s, known))
+            rep = validate_candidates(_session_input(s, known), out, min_quote_chars=min_quote_chars,
+                                      lawyer_labels=lawyer_labels, assistant_labels=assistant_labels)
+            for f in rep.kept:
+                if f.subject and f.subject not in known:
+                    known.append(f.subject)
+        results.append((s, rep))
+
+    texts = [f.text for _, rep in results for f in rep.kept]
+    vectors = normalise_vectors(await svc._embed_documents(embedder, texts)) if texts else None
+
+    async with client_write_lock(db, index, client_id):
+        status = (await db.execute(
+            select(MemoryClientModel.status).where(MemoryClientModel.client_id == client_id,
+                                                   MemoryClientModel.owner_user_id == user_id)
+        )).scalar_one_or_none()
+        if status != "active" or index.is_tombstoned(client_id):
+            index.refused_writes += 1
+            logger.warning("memory extraction write refused for client %s: status=%s", client_id, status)
+            await db.rollback()
+            if status in (None, "deleted"):
+                raise svc.ClientNotFound(client_id)
+            raise svc.ClientDeleting(client_id)
+        if _inside_lock is not None:
+            await _inside_lock()
+        old_index = index.load(client_id, embedder.provider, embedder.model, sub=FACTS)
+        try:
+            new_index, totals = await _write(db, index, embedder, extractor, client_id,
+                                             results, vectors, old_index)
+            index.publish(client_id, new_index, sub=FACTS)
+            await db.commit()
+        except Exception as e:
+            svc.log_failure("extraction write (fact index rolled back)", e, client_id=client_id)
+            await db.rollback()
+            if not index.is_tombstoned(client_id):
+                index.publish(client_id, old_index, sub=FACTS)
+            raise
+
+    dropped = Counter()
+    for _, rep in results:
+        dropped.update(rep.dropped)
+    report = {
+        "sessions": len(results),
+        "candidates": sum(r.candidates for _, r in results),
+        "kept": sum(len(r.kept) for _, r in results),
+        "dropped": dict(dropped),
+        "dropped_by_quote_check": sum(dropped.get(k, 0) for k in QUOTE_CHECK_REASONS),
+        "entities_dropped": sum(r.entities_dropped for _, r in results),
+        **totals,
+    }
+    logger.info("memory extraction client=%s sessions=%d candidates=%d kept=%d dropped=%d links=%d",
+                client_id, report["sessions"], report["candidates"], report["kept"],
+                sum(dropped.values()), report["links_total"])
+    return report
+
+
+async def _write(db, index, embedder, extractor, client_id, results, vectors, old_index):
+    sids = [s.session_id for s, _ in results]
+    # Sessions must still exist (they are only removed with the whole client).
+    present = set((await db.execute(
+        select(MemorySessionModel.session_id).where(MemorySessionModel.client_id == client_id,
+                                                    MemorySessionModel.session_id.in_(sids)))).scalars())
+    if present != set(sids):
+        raise svc.ClientNotFound(client_id)
+
+    # 1. Remove the previous extraction of these sessions. All links go too: they are
+    #    recomputed from every fact below. Children first.
+    old_fact_ids = list((await db.execute(
+        select(MemoryFactModel.fact_id).where(MemoryFactModel.client_id == client_id,
+                                              MemoryFactModel.session_id.in_(sids)))).scalars())
+    await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id))
+    if old_fact_ids:
+        await db.execute(delete(MemoryFactEntityModel).where(
+            MemoryFactEntityModel.fact_id.in_(old_fact_ids)))
+        await db.execute(delete(MemoryFactModel).where(MemoryFactModel.fact_id.in_(old_fact_ids)))
+    await db.execute(delete(MemoryExtractionRunModel).where(
+        MemoryExtractionRunModel.client_id == client_id,
+        MemoryExtractionRunModel.session_id.in_(sids)))
+    await db.flush()
+
+    # 2. New facts (parents), then entities, then fact-entity rows, then runs.
+    new_vec: dict[str, np.ndarray] = {}
+    pending_mentions = []
+    vi = 0
+    for s, rep in results:
+        for f in rep.kept:
+            fid = svc.new_id()
+            db.add(MemoryFactModel(
+                fact_id=fid, client_id=client_id, session_id=s.session_id, fact_type=f.fact_type,
+                text=f.text, speaker=f.speaker, speaker_role=f.speaker_role, stated_at=f.stated_at,
+                event_date=f.event_date, due_date=f.due_date, status=base_status(f.fact_type),
+                subject=f.subject, subject_key=f.subject_key, exclusive=f.exclusive,
+                quote=f.quote, quote_start=f.quote_start, quote_end=f.quote_end,
+                extractor_provider=extractor.provider, extractor_model=extractor.model,
+                extractor_version=extractor.version))
+            new_vec[fid] = vectors[vi]
+            vi += 1
+            pending_mentions.extend((fid, m) for m in f.entities)
+    await db.flush()
+
+    keys = sorted({m.name_key for _, m in pending_mentions})
+    ents = {}
+    if keys:
+        ents = {e.name_key: e for e in (await db.execute(
+            select(MemoryEntityModel).where(MemoryEntityModel.client_id == client_id,
+                                            MemoryEntityModel.name_key.in_(keys)))).scalars()}
+    for _, m in pending_mentions:
+        e = ents.get(m.name_key)
+        if e is None:
+            e = ents[m.name_key] = MemoryEntityModel(
+                entity_id=svc.new_id(), client_id=client_id, name=m.name, name_key=m.name_key,
+                aliases=[m.name])
+            db.add(e)
+        elif m.name not in (e.aliases or []):
+            e.aliases = [*(e.aliases or []), m.name]
+    await db.flush()
+    for fid, m in pending_mentions:
+        db.add(MemoryFactEntityModel(fact_id=fid, entity_id=ents[m.name_key].entity_id,
+                                     client_id=client_id, mention_start=m.start, mention_end=m.end))
+    for s, rep in results:
+        db.add(MemoryExtractionRunModel(
+            run_id=svc.new_id(), client_id=client_id, session_id=s.session_id,
+            extractor_provider=extractor.provider, extractor_model=extractor.model,
+            extractor_version=extractor.version, candidates=rep.candidates, kept=len(rep.kept),
+            dropped=dict(rep.dropped)))
+    await db.flush()
+
+    # 3. Orphan entities (their facts were re-extracted away).
+    used = select(MemoryFactEntityModel.entity_id).where(MemoryFactEntityModel.client_id == client_id)
+    await db.execute(delete(MemoryEntityModel).where(MemoryEntityModel.client_id == client_id,
+                                                     MemoryEntityModel.entity_id.not_in(used)))
+    await db.flush()
+
+    # 4. Supersession over ALL of the client's facts (order-independent).
+    facts = list((await db.execute(
+        select(MemoryFactModel).where(MemoryFactModel.client_id == client_id)
+        .order_by(MemoryFactModel.stated_at, MemoryFactModel.session_id, MemoryFactModel.quote_start)
+    )).scalars())
+    links = plan_supersession([FactRef(f.fact_id, f.session_id, f.fact_type, f.speaker_role,
+                                       f.subject_key, f.exclusive, f.stated_at, f.quote_start)
+                               for f in facts])
+    superseded = {lk.to_fact_id for lk in links}
+    for f in facts:
+        if f.fact_id in superseded:
+            f.status = "superseded"
+        elif f.status == "superseded":
+            f.status = base_status(f.fact_type)      # its successor went away
+    for lk in links:
+        db.add(MemoryLinkModel(link_id=svc.new_id(), client_id=client_id, from_fact_id=lk.from_fact_id,
+                               to_fact_id=lk.to_fact_id, relation="supersedes", reason=lk.reason))
+    await db.flush()
+
+    # 5. The fact index: every fact of the client, old vectors reused.
+    old_vec = {}
+    if old_index is not None and old_index.vectors is not None:
+        old_vec = {r["fact_id"]: old_index.vectors[i] for i, r in enumerate(old_index.rows)}
+    rows, vecs, missing = [], [], 0
+    for f in facts:
+        v = new_vec.get(f.fact_id)
+        if v is None:
+            v = old_vec.get(f.fact_id)
+        if v is None:
+            missing += 1
+            continue
+        rows.append({"fact_id": f.fact_id, "session_id": f.session_id, "text": f.text})
+        vecs.append(v)
+    if missing:
+        logger.warning("memory fact index for client %s: %d fact(s) without a vector were left out; "
+                       "POST .../extract rebuilds it", client_id, missing)
+    if rows:
+        dim = int(len(vecs[0]))
+        new_index = index.new_index(embedder.provider, embedder.model, dim).with_added(
+            rows, np.asarray(vecs, dtype="float32"))
+    else:
+        new_index = None
+    return new_index, {"facts_total": len(facts), "links_total": len(links),
+                       "facts_without_vector": missing}
+
+
+# ─── reads ───────────────────────────────────────────────────────────────────
+async def _session_map(db: AsyncSession, client_id: str) -> dict[str, MemorySessionModel]:
+    return {s.session_id: s for s in await svc.list_sessions(db, client_id)}
+
+
+async def _verified_facts(db: AsyncSession, client_id: str, *, fact_type=None, status=None):
+    """The client's facts whose stored quote is still exactly its session's slice.
+    Returns (facts, sessions, dropped_at_read)."""
+    stmt = select(MemoryFactModel).where(MemoryFactModel.client_id == client_id)
+    if fact_type:
+        stmt = stmt.where(MemoryFactModel.fact_type == fact_type)
+    if status:
+        stmt = stmt.where(MemoryFactModel.status == status)
+    stmt = stmt.order_by(MemoryFactModel.stated_at, MemoryFactModel.session_id, MemoryFactModel.quote_start)
+    facts = list((await db.execute(stmt)).scalars())
+    sessions = await _session_map(db, client_id)
+    ok, dropped = [], 0
+    for f in facts:
+        s = sessions.get(f.session_id)
+        if s is None or not quote_still_valid(s.text, f.quote, f.quote_start, f.quote_end):
+            dropped += 1
+            continue
+        ok.append(f)
+    if dropped:
+        logger.warning("memory read: %d fact(s) of client %s failed the quote re-check", dropped, client_id)
+    return ok, sessions, dropped
+
+
+async def _links(db, client_id):
+    return list((await db.execute(select(MemoryLinkModel).where(
+        MemoryLinkModel.client_id == client_id).order_by(MemoryLinkModel.from_fact_id,
+                                                         MemoryLinkModel.to_fact_id))).scalars())
+
+
+async def _entity_names(db, client_id) -> dict[str, list[str]]:
+    rows = await db.execute(
+        select(MemoryFactEntityModel.fact_id, MemoryEntityModel.name)
+        .join(MemoryEntityModel, MemoryEntityModel.entity_id == MemoryFactEntityModel.entity_id)
+        .where(MemoryFactEntityModel.client_id == client_id, MemoryEntityModel.client_id == client_id))
+    out: dict[str, list[str]] = {}
+    for fid, name in rows:
+        out.setdefault(fid, []).append(name)
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def _fact_dict(f, s, links, ents) -> dict:
+    return {
+        "fact_id": f.fact_id, "session_id": f.session_id, "fact_type": f.fact_type, "text": f.text,
+        "speaker": f.speaker, "speaker_role": f.speaker_role, "source_type": s.source_type,
+        "stated_at": f.stated_at, "event_date": f.event_date, "due_date": f.due_date,
+        "status": f.status, "subject": f.subject, "exclusive": f.exclusive,
+        "quote": f.quote, "quote_start": f.quote_start, "quote_end": f.quote_end,
+        "supersedes": [lk.to_fact_id for lk in links if lk.from_fact_id == f.fact_id],
+        "superseded_by": [lk.from_fact_id for lk in links if lk.to_fact_id == f.fact_id],
+        "entities": ents.get(f.fact_id, []),
+        "extractor": {"provider": f.extractor_provider, "model": f.extractor_model,
+                      "version": f.extractor_version},
+    }
+
+
+async def extraction_drop_totals(db: AsyncSession, client_id: str) -> tuple[Counter, int]:
+    """(dropped-by-reason summed over the client's extraction runs, sessions extracted)."""
+    runs = list((await db.execute(select(MemoryExtractionRunModel).where(
+        MemoryExtractionRunModel.client_id == client_id))).scalars())
+    tot: Counter = Counter()
+    for r in runs:
+        tot.update({k: int(v) for k, v in (r.dropped or {}).items()})
+    return tot, len(runs)
+
+
+async def list_facts(db: AsyncSession, client_id: str, *, fact_type=None, status=None) -> dict:
+    facts, sessions, dropped = await _verified_facts(db, client_id, fact_type=fact_type, status=status)
+    links, ents = await _links(db, client_id), await _entity_names(db, client_id)
+    return {"client_id": client_id, "dropped_at_read": dropped,
+            "facts": [_fact_dict(f, sessions[f.session_id], links, ents) for f in facts]}
+
+
+async def timeline(db: AsyncSession, client_id: str) -> dict:
+    """Facts by event time: event_date when the extractor gave one, else stated_at."""
+    facts, sessions, dropped = await _verified_facts(db, client_id)
+    links, ents = await _links(db, client_id), await _entity_names(db, client_id)
+    items = []
+    for f in facts:
+        d = _fact_dict(f, sessions[f.session_id], links, ents)
+        when = f.event_date or _ts(f.stated_at).date()
+        d["time"] = when
+        d["time_basis"] = "event_date" if f.event_date else "stated_at"
+        items.append((when, _ts(f.stated_at), f.session_id, f.quote_start, d))
+    items.sort(key=lambda t: t[:4])
+    return {"client_id": client_id, "dropped_at_read": dropped, "items": [t[4] for t in items]}
+
+
+async def open_items(db: AsyncSession, client_id: str) -> dict:
+    facts, sessions, dropped = await _verified_facts(db, client_id, fact_type="deadline_todo",
+                                                     status="open")
+    links, ents = await _links(db, client_id), await _entity_names(db, client_id)
+    facts.sort(key=lambda f: (f.due_date is None, f.due_date or _ts(f.stated_at).date(),
+                              _ts(f.stated_at), f.quote_start))
+    return {"client_id": client_id, "dropped_at_read": dropped,
+            "items": [_fact_dict(f, sessions[f.session_id], links, ents) for f in facts]}
+
+
+async def graph(db: AsyncSession, client_id: str) -> dict:
+    """Display only (design §8). Every node carries a verbatim quote that passed the
+    read-time re-check; items that fail are dropped and counted."""
+    facts, sessions, dropped_read = await _verified_facts(db, client_id)
+    by_id = {f.fact_id: f for f in facts}
+    nodes = [{
+        "id": f"fact:{f.fact_id}", "kind": "fact", "label": f.text, "fact_type": f.fact_type,
+        "status": f.status, "speaker": f.speaker, "speaker_role": f.speaker_role,
+        "stated_at": f.stated_at, "session_id": f.session_id, "quote": f.quote,
+        "quote_start": f.quote_start, "quote_end": f.quote_end,
+    } for f in facts]
+    edges = [{"source": f"fact:{lk.from_fact_id}", "target": f"fact:{lk.to_fact_id}",
+              "kind": "supersedes", "reason": lk.reason}
+             for lk in await _links(db, client_id) if lk.from_fact_id in by_id and lk.to_fact_id in by_id]
+
+    rows = (await db.execute(
+        select(MemoryFactEntityModel, MemoryEntityModel)
+        .join(MemoryEntityModel, MemoryEntityModel.entity_id == MemoryFactEntityModel.entity_id)
+        .where(MemoryFactEntityModel.client_id == client_id, MemoryEntityModel.client_id == client_id)
+        .order_by(MemoryEntityModel.entity_id, MemoryFactEntityModel.fact_id))).all()
+    ent_nodes: dict[str, dict] = {}
+    for fe, e in rows:
+        f = by_id.get(fe.fact_id)
+        if f is None:
+            continue
+        text = sessions[f.session_id].text
+        mention = text[fe.mention_start:fe.mention_end]
+        # Same comparison key the entity was merged by (an alias may differ from e.name).
+        if normalise_key(mention) != e.name_key:
+            dropped_read += 1
+            continue
+        node = ent_nodes.get(e.entity_id)
+        if node is None:
+            node = ent_nodes[e.entity_id] = {
+                "id": f"entity:{e.entity_id}", "kind": "entity", "label": e.name,
+                "aliases": list(e.aliases or []), "session_id": f.session_id, "quote": mention,
+                "quote_start": fe.mention_start, "quote_end": fe.mention_end}
+        edges.append({"source": f"fact:{fe.fact_id}", "target": f"entity:{e.entity_id}",
+                      "kind": "mentions", "reason": None})
+    nodes.extend(ent_nodes.values())
+    drops, extracted = await extraction_drop_totals(db, client_id)
+    return {
+        "client_id": client_id, "nodes": nodes, "edges": edges,
+        "sessions_extracted": extracted,
+        "dropped_by_quote_check": sum(drops.get(k, 0) for k in QUOTE_CHECK_REASONS),
+        "dropped_by_reason": dict(drops),
+        "dropped_at_read": dropped_read,
+    }
+
+
+# ─── recall arm C ────────────────────────────────────────────────────────────
+def _fuse_facts(vec_hits, bm_hits, rrf_k: int) -> list[tuple[str, float]]:
+    score: dict[str, float] = {}
+    for hits in (vec_hits, bm_hits):
+        for rank, (row, _) in enumerate(hits, start=1):
+            score[row["fact_id"]] = score.get(row["fact_id"], 0.0) + 1.0 / (rrf_k + rank)
+    return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+async def recall_c(
+    db: AsyncSession,
+    index: MemoryIndexManager,
+    embedder: MemoryEmbedder,
+    *,
+    client_id: str,
+    query: str,
+    k: int,
+    fetch_k: int,
+    max_fact_passages: int,
+    fact_fetch_k: int,
+    rrf_k: int,
+    rerank_provider: str = "none",
+) -> dict:
+    """Arm C (design §7): the top-k verbatim chunks (exactly arm B), plus at most
+    `max_fact_passages` MORE chunks reached through the top fact hits by their quote
+    offsets (a quote across two chunks takes both), deduplicated. One query embedding."""
+    qvec = normalise_vectors([await svc._embed_query(embedder, query)])[0]
+    base = await svc.recall(db, index, embedder, client_id=client_id, query=query, k=k,
+                            fetch_k=fetch_k, rrf_k=rrf_k, rerank_provider=rerank_provider,
+                            query_vector=qvec)
+    results = [{**h, "via": "recall", "fact_ids": []} for h in base]
+    seen = {h["chunk_id"]: h for h in results}
+    fact_hits: list[dict] = []
+    dropped_read = 0
+    fi = index.load(client_id, embedder.provider, embedder.model, sub=FACTS)
+    if fi is not None and fi.rows and max_fact_passages > 0:
+        vec = [(r, s) for r, s in fi.vector_search(np.asarray(qvec), fact_fetch_k) if s > 0.0]
+        fused = _fuse_facts(vec, fi.bm25_search(query, fact_fetch_k), rrf_k)[:fact_fetch_k]
+        ids = [fid for fid, _ in fused]
+        facts = {f.fact_id: f for f in (await db.execute(select(MemoryFactModel).where(
+            MemoryFactModel.client_id == client_id, MemoryFactModel.fact_id.in_(ids)))).scalars()}
+        sessions = await _session_map(db, client_id) if facts else {}
+        added = 0
+        for fid, score in fused:
+            if added >= max_fact_passages:
+                break
+            f = facts.get(fid)
+            s = sessions.get(f.session_id) if f else None
+            if f is None or s is None or not quote_still_valid(s.text, f.quote, f.quote_start, f.quote_end):
+                dropped_read += 1
+                continue
+            chunks = list((await db.execute(
+                select(MemoryChunkModel).where(
+                    MemoryChunkModel.client_id == client_id,
+                    MemoryChunkModel.session_id == f.session_id,
+                    MemoryChunkModel.start_char < f.quote_end,
+                    MemoryChunkModel.end_char > f.quote_start)
+                .order_by(MemoryChunkModel.chunk_index))).scalars())
+            reached = []
+            for ch in chunks:
+                if ch.chunk_id in seen:
+                    if fid not in seen[ch.chunk_id]["fact_ids"]:
+                        seen[ch.chunk_id]["fact_ids"].append(fid)
+                    reached.append(ch.chunk_id)
+                    continue
+                if added >= max_fact_passages:
+                    break
+                p = {"chunk_id": ch.chunk_id, "session_id": ch.session_id, "chunk_index": ch.chunk_index,
+                     "start_char": ch.start_char, "end_char": ch.end_char, "speaker": ch.speaker,
+                     "text": ch.text, "occurred_at": s.occurred_at, "source": s.source,
+                     "source_type": s.source_type, "score": None, "vector_rank": None,
+                     "vector_score": None, "bm25_rank": None, "bm25_score": None,
+                     "via": "fact", "fact_ids": [fid]}
+                results.append(p)
+                seen[ch.chunk_id] = p
+                reached.append(ch.chunk_id)
+                added += 1
+            fact_hits.append({"fact_id": fid, "score": score, "chunk_ids": reached})
+    return {"client_id": client_id, "query": query, "k": k, "max_fact_passages": max_fact_passages,
+            "results": results, "fact_hits": fact_hits,
+            "added_via_facts": sum(1 for r in results if r["via"] == "fact"),
+            "dropped_at_read": dropped_read}

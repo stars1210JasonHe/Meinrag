@@ -4,6 +4,11 @@ One directory per client, ``<root>/<client_id>/index/``:
     index.faiss   faiss.IndexFlatIP over L2-normalised vectors (score = cosine)
     chunks.json   [{"chunk_id", "session_id", "text"}] in index row order
     meta.json     {"format", "embedding_provider", "embedding_model", "dim", "count"}
+P2 adds the client's FACT index in ``<root>/<client_id>/facts/index/`` (same files;
+rows are {"fact_id", "session_id", "text"}), with its own ``.save-*``/``.prev-*`` inside
+``facts/`` -- so the chunk index's recovery (which scans ``<client_id>/``) and the fact
+index's (which scans ``<client_id>/facts/``) never see each other's leftovers, and
+deleting ``<root>/<client_id>/`` removes both.
 
 Deliberately NOT a VectorStoreManager: it has no get_all_documents / as_retriever,
 so nothing written for the main index (BM25 builders, edge builders, health) can be
@@ -46,6 +51,7 @@ logger = logging.getLogger(__name__)
 INDEX_FORMAT = 1
 _CLIENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _INDEX_FILES = ("index.faiss", "chunks.json", "meta.json")
+_SUBS = ("facts",)
 
 
 class MemoryIndexError(Exception):
@@ -179,6 +185,20 @@ class MemoryIndexManager:
     def _live_dir(self, client_id: str) -> Path:
         return self.client_dir(client_id) / "index"
 
+    def base_dir(self, client_id: str, sub: str | None = None) -> Path:
+        """The directory holding one index kind: the client dir (chunks) or a fixed
+        sub-directory of it (sub="facts")."""
+        cdir = self.client_dir(client_id)
+        if sub is None:
+            return cdir
+        if sub not in _SUBS:
+            raise MemoryIndexError(f"unknown index kind {sub!r}")
+        return cdir / sub
+
+    @staticmethod
+    def _key(client_id: str, sub: str | None) -> str:
+        return client_id if sub is None else f"{client_id}/{sub}"
+
     # -- locking / tombstones -------------------------------------------------
     def lock(self, client_id: str) -> asyncio.Lock:
         lk = self._locks.get(client_id)
@@ -191,6 +211,10 @@ class MemoryIndexManager:
 
     # -- cache ---------------------------------------------------------------
     def cached_client_ids(self) -> list[str]:
+        """Clients whose CHUNK index is cached (fact indexes: cached_keys())."""
+        return [k for k in self._cache.keys() if "/" not in k]
+
+    def cached_keys(self) -> list[str]:
         return list(self._cache.keys())
 
     def _cache_put(self, client_id: str, ci: ClientIndex) -> None:
@@ -204,7 +228,7 @@ class MemoryIndexManager:
                 break
             if cid == client_id:
                 continue
-            lk = self._locks.get(cid)
+            lk = self._locks.get(cid.split("/", 1)[0])
             if lk is not None and lk.locked():
                 continue
             del self._cache[cid]
@@ -227,15 +251,17 @@ class MemoryIndexManager:
         ci.rebuild()
         return ci
 
-    def load(self, client_id: str, provider: str, model: str) -> ClientIndex | None:
+    def load(self, client_id: str, provider: str, model: str,
+             sub: str | None = None) -> ClientIndex | None:
         """The client's index (cached or from disk), or None if it has none yet.
 
         Raises EmbeddingModelMismatch when the index was built with another embedding
         provider or model: mixing vectors of two models in one index silently ruins recall.
         """
-        ci = self._cache.get(client_id)
+        key = self._key(client_id, sub)
+        ci = self._cache.get(key)
         if ci is None:
-            cdir = self.client_dir(client_id)
+            cdir = self.base_dir(client_id, sub)
             live = cdir / "index"
             if not live.exists() and cdir.is_dir():
                 # Only this client's own directory is ever scanned: a .prev- left by
@@ -252,9 +278,9 @@ class MemoryIndexManager:
             if not live.exists():
                 return None
             ci = self._read_dir(live)
-            self._cache_put(client_id, ci)
+            self._cache_put(key, ci)
         else:
-            self._cache.move_to_end(client_id)
+            self._cache.move_to_end(key)
         if (ci.embedding_provider, ci.embedding_model) != (provider, model):
             raise EmbeddingModelMismatch(
                 f"client memory index for {client_id} was built with embedding "
@@ -263,7 +289,7 @@ class MemoryIndexManager:
                 "or extended.")
         return ci
 
-    def publish(self, client_id: str, ci: ClientIndex | None) -> None:
+    def publish(self, client_id: str, ci: ClientIndex | None, sub: str | None = None) -> None:
         """Write `ci` as the client's live index (atomically) and cache it.
 
         `ci=None` removes the live index (used to roll back a client's first ingest).
@@ -271,10 +297,11 @@ class MemoryIndexManager:
         """
         if self.is_tombstoned(client_id):
             raise ClientTombstoned(client_id)
-        cdir = self.client_dir(client_id)
+        key = self._key(client_id, sub)
+        cdir = self.base_dir(client_id, sub)
         live = cdir / "index"
         if ci is None:
-            self._cache.pop(client_id, None)
+            self._cache.pop(key, None)
             shutil.rmtree(live, ignore_errors=True)
             return
         cdir.mkdir(parents=True, exist_ok=True)
@@ -302,7 +329,7 @@ class MemoryIndexManager:
         finally:
             if tmp is not None:
                 shutil.rmtree(tmp, ignore_errors=True)
-        self._cache_put(client_id, ci)
+        self._cache_put(key, ci)
 
     def new_index(self, provider: str, model: str, dim: int) -> ClientIndex:
         ci = ClientIndex(provider, model, dim)
@@ -318,6 +345,7 @@ class MemoryIndexManager:
         """
         cdir = self.client_dir(client_id)
         self._tombstoned.add(client_id)
-        self._cache.pop(client_id, None)
+        for key in [k for k in self._cache if k == client_id or k.startswith(client_id + "/")]:
+            self._cache.pop(key, None)
         if cdir.exists():
             shutil.rmtree(cdir)

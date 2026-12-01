@@ -1,4 +1,5 @@
-"""/memory -- per-client verbatim session store with raw-text recall (P1).
+"""/memory -- per-client verbatim session store with raw-text recall (P1), plus
+P2 fact extraction, facts / timeline / open items / graph, and recall arm C.
 
 Every route:
   - is gated by CLIENT_MEMORY_ENABLED (404 when off, see require_client_memory_enabled);
@@ -17,6 +18,8 @@ Tokens are issued/granted/revoked only by `python -m app.memory.tokens`; no HTTP
 touches them. This router must never be added to frontend/nginx.conf.
 
 No LLM, no query expansion, no web search, no hosted rerank anywhere in P1.
+P2: the ONLY LLM call is fact extraction (CLIENT_MEMORY_EXTRACTION_ENABLED, default
+off), made on session add and on POST .../extract. All other P2 routes are read-only.
 Nothing is written to chat_sessions / chat_messages.
 
 Errors: every route runs inside _MemoryRoute, which turns any exception that is not
@@ -40,15 +43,18 @@ from app.dependencies import (
     ClientScope, MemoryPrincipal, get_client_memory_index, get_db, get_memory_principal,
     get_settings, require_client_memory_enabled, resolve_client_scope,
 )
+from app.memory import facts as fx
 from app.memory import service as svc
 from app.memory.embeddings import (
     MemoryEmbedder, MemoryEmbeddingUnavailable, get_client_memory_embedder,
 )
+from app.memory.extraction import ExtractionFailed, FactExtractor, get_client_memory_extractor
 from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
-    ClientCreate, ClientInfo, DeleteResponse, FullTextResponse, RecallHit, RecallRequest,
-    RecallResponse,
-    SessionCreate, SessionDetail, SessionSummary,
+    ClientCreate, ClientInfo, DeleteResponse, ExtractionOutcome, ExtractionReport, FactStatus,
+    FactsResponse, FactType, FullTextResponse, GraphResponse, OpenItemsResponse, RecallCRequest,
+    RecallCResponse, RecallHit, RecallRequest, RecallResponse,
+    SessionCreate, SessionCreated, SessionDetail, SessionSummary, TimelineResponse,
 )
 
 _NOT_FOUND = "Client not found"
@@ -61,6 +67,9 @@ def _unexpected(exc: Exception, route_name: str, client_id: str | None) -> HTTPE
     if isinstance(exc, svc.EmbeddingFailed):
         svc.log_failure(f"{route_name} (embedding provider)", exc, client_id=cid)
         return HTTPException(status_code=502, detail="Embedding provider error")
+    if isinstance(exc, ExtractionFailed):
+        svc.log_failure(f"{route_name} (extraction provider)", exc, client_id=cid)
+        return HTTPException(status_code=502, detail="Extraction provider error")
     svc.log_failure(route_name, exc, client_id=cid)
     return HTTPException(status_code=500, detail="Internal error in client memory")
 
@@ -146,7 +155,14 @@ async def get_client(
         raise _http(e) from None
 
 
-@router.post("/clients/{client_id}/sessions", response_model=SessionSummary, status_code=201)
+def _extract_kwargs(settings: Settings) -> dict:
+    return dict(min_quote_chars=settings.client_memory_quote_min_chars,
+                max_chars=settings.client_memory_extraction_max_chars,
+                lawyer_labels=settings.client_memory_lawyer_speaker_labels,
+                assistant_labels=settings.client_memory_assistant_speaker_labels)
+
+
+@router.post("/clients/{client_id}/sessions", response_model=SessionCreated, status_code=201)
 async def add_session(
     body: SessionCreate,
     scope: ClientScope = Depends(resolve_client_scope),
@@ -154,6 +170,7 @@ async def add_session(
     db: AsyncSession = Depends(get_db),
     embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
     index: MemoryIndexManager = Depends(get_client_memory_index),
+    extractor: FactExtractor | None = Depends(get_client_memory_extractor),
 ):
     if len(body.text) > settings.client_memory_max_session_chars:
         raise HTTPException(
@@ -170,9 +187,23 @@ async def add_session(
         )
     except Exception as e:
         raise _http(e) from None
-    return SessionSummary(session_id=session.session_id, occurred_at=session.occurred_at,
+    # The session is stored and committed. Extraction failing does not undo that: the
+    # outcome says "failed" (class name only) and POST .../extract can be retried.
+    if extractor is None:
+        outcome = ExtractionOutcome(status="disabled")
+    else:
+        try:
+            rep = await fx.extract_sessions(
+                db, index, embedder, extractor, client_id=scope.client_id, user_id=scope.user_id,
+                session_ids=[session.session_id], **_extract_kwargs(settings))
+            outcome = ExtractionOutcome(status="ok", report=ExtractionReport(**rep))
+        except Exception as e:
+            svc.log_failure("extraction on session add", e, client_id=scope.client_id,
+                            session_id=session.session_id)
+            outcome = ExtractionOutcome(status="failed", error=type(e).__name__)
+    return SessionCreated(session_id=session.session_id, occurred_at=session.occurred_at,
                           source=session.source, source_type=session.source_type,
-                          char_count=len(session.text), chunk_count=n)
+                          char_count=len(session.text), chunk_count=n, extraction=outcome)
 
 
 @router.get("/clients/{client_id}/sessions", response_model=list[SessionSummary])
@@ -261,3 +292,100 @@ async def delete_client(
         # 'deleting' and DELETE can be retried.
         raise HTTPException(status_code=500, detail={"client_id": scope.client_id, "remaining": rem})
     return DeleteResponse(client_id=scope.client_id, deleted=True, remaining=rem)
+
+
+# ─── P2 ──────────────────────────────────────────────────────────────────────
+async def _active(db: AsyncSession, scope: ClientScope) -> None:
+    try:
+        await svc.get_active_client(db, scope.client_id, scope.user_id)
+    except Exception as e:
+        raise _http(e) from None
+
+
+@router.post("/clients/{client_id}/extract", response_model=ExtractionReport)
+async def extract(
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
+    index: MemoryIndexManager = Depends(get_client_memory_index),
+    extractor: FactExtractor | None = Depends(get_client_memory_extractor),
+):
+    """(Re)extract every session of the client. Idempotent: each session's facts are
+    replaced, and supersession is recomputed over all of the client's facts."""
+    await _active(db, scope)
+    if extractor is None:
+        raise HTTPException(status_code=409,
+                            detail="Fact extraction is disabled (CLIENT_MEMORY_EXTRACTION_ENABLED)")
+    try:
+        rep = await fx.extract_sessions(db, index, embedder, extractor, client_id=scope.client_id,
+                                        user_id=scope.user_id, session_ids=None,
+                                        **_extract_kwargs(settings))
+    except Exception as e:
+        raise _http(e) from None
+    return ExtractionReport(**rep)
+
+
+@router.get("/clients/{client_id}/facts", response_model=FactsResponse)
+async def list_facts(
+    fact_type: FactType | None = None,
+    status: FactStatus | None = None,
+    scope: ClientScope = Depends(resolve_client_scope),
+    db: AsyncSession = Depends(get_db),
+):
+    await _active(db, scope)
+    return FactsResponse(**await fx.list_facts(db, scope.client_id, fact_type=fact_type, status=status))
+
+
+@router.get("/clients/{client_id}/timeline", response_model=TimelineResponse)
+async def timeline(
+    scope: ClientScope = Depends(resolve_client_scope),
+    db: AsyncSession = Depends(get_db),
+):
+    await _active(db, scope)
+    return TimelineResponse(**await fx.timeline(db, scope.client_id))
+
+
+@router.get("/clients/{client_id}/open-items", response_model=OpenItemsResponse)
+async def open_items(
+    scope: ClientScope = Depends(resolve_client_scope),
+    db: AsyncSession = Depends(get_db),
+):
+    await _active(db, scope)
+    return OpenItemsResponse(**await fx.open_items(db, scope.client_id))
+
+
+@router.get("/clients/{client_id}/graph", response_model=GraphResponse)
+async def graph(
+    scope: ClientScope = Depends(resolve_client_scope),
+    db: AsyncSession = Depends(get_db),
+):
+    """Display data only (design §8): nodes = facts + entities, edges = supersedes +
+    mentions. Every node carries its verbatim quote; failures are dropped and counted."""
+    await _active(db, scope)
+    return GraphResponse(**await fx.graph(db, scope.client_id))
+
+
+@router.post("/clients/{client_id}/recall-c", response_model=RecallCResponse)
+async def recall_c(
+    body: RecallCRequest,
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
+    index: MemoryIndexManager = Depends(get_client_memory_index),
+):
+    """Experiment arm C (design §7): top-k verbatim chunks + at most
+    CLIENT_MEMORY_RECALL_C_MAX_FACT_PASSAGES more passages reached via fact hits."""
+    k = body.k or settings.client_memory_recall_c_k
+    try:
+        await svc.get_active_client(db, scope.client_id, scope.user_id)
+        out = await fx.recall_c(
+            db, index, embedder, client_id=scope.client_id, query=body.query, k=k,
+            fetch_k=max(k, settings.client_memory_recall_fetch_k),
+            max_fact_passages=settings.client_memory_recall_c_max_fact_passages,
+            fact_fetch_k=settings.client_memory_recall_c_fact_fetch_k, rrf_k=settings.rrf_k,
+            rerank_provider=settings.client_memory_rerank_provider)
+    except Exception as e:
+        raise _http(e) from None
+    return RecallCResponse(**out)

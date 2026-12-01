@@ -23,15 +23,15 @@ There is no task cancellation (FastAPI BackgroundTasks and arq have none); a wri
 that embedded before the delete fails its in-lock status check afterwards.
 
 LIMITS -- NOT cross-process safe:
-- The lock is in-process. P1 has exactly one writer process (the API; no background
-  writer), which is the only case this design covers.
-- P2 TODO: an arq extraction worker is a second process. Before it writes, writer and
-  delete must both take a Postgres advisory lock (pg_advisory_xact_lock on a hash of
-  client_id) in their write transaction, the worker must reload the client's index
-  from disk inside that lock (its LRU cache is not invalidated by the API process),
-  and this must be tested against a real PostgreSQL -- SQLite has no equivalent, and
-  SQLAlchemy's with_for_update() is silently dropped on SQLite, so no SQLite test can
-  show it.
+- P2: every writer (ingest, extraction, delete) holds app.memory.locking.client_write_lock:
+  the in-process lock PLUS, on PostgreSQL, pg_advisory_xact_lock on a hash of client_id,
+  taken as the first statement of the write transaction (released by its commit).
+  SQLite has no equivalent (no-op there) and with_for_update() is silently dropped on
+  SQLite, so the cross-process half is only provable on a real PostgreSQL
+  (scripts/memory_advisory_lock_check.py).
+- Still one writer PROCESS: extraction runs inside the API process. A second writer
+  process (arq) would also have to reload the client's index from disk inside the lock
+  (its LRU cache is not invalidated by the API process).
 - The DB status check inside the lock stays: it is what a cross-process lock will
   rely on.
 - Nothing here logs query or session text (only ids and counts). An unexpected
@@ -60,12 +60,14 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
-    MEMORY_SOURCE_TYPES, MemoryChunkModel, MemoryClientModel, MemorySessionModel,
-    MemoryTokenClientModel,
+    MEMORY_SOURCE_TYPES, MemoryChunkModel, MemoryClientModel, MemoryEntityModel,
+    MemoryExtractionRunModel, MemoryFactEntityModel, MemoryFactModel, MemoryLinkModel,
+    MemorySessionModel, MemoryTokenClientModel,
 )
 from app.memory.chunking import split_session
 from app.memory.embeddings import MemoryEmbedder, MemoryEmbeddingUnavailable
 from app.memory.index import MemoryIndexManager, normalise_vectors
+from app.memory.locking import client_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -265,7 +267,7 @@ async def ingest_session(
     if _before_write is not None:
         await _before_write()
 
-    async with index.lock(client_id):
+    async with client_write_lock(db, index, client_id):
         # WRITE-TIME CHECK, inside the lock. A delete may have begun ('deleting') or
         # finished ('deleted') since the first check.
         status = (await db.execute(
@@ -364,8 +366,12 @@ async def recall(
     fetch_k: int,
     rrf_k: int,
     rerank_provider: str = "none",
+    query_vector: np.ndarray | None = None,
 ) -> list[dict]:
     """Vector + BM25 over this client's chunks only, fused by RRF.
+
+    query_vector: an already-normalised embedding of `query` (arm C embeds once and
+    reuses it for the fact index); None = embed here.
 
     Self-contained on purpose: it does NOT call app.services.retrieval
     (retrieve_and_rank's BM25 cache is keyed only by tokenizer + doc_ids, so a client
@@ -375,7 +381,8 @@ async def recall(
     ci = index.load(client_id, embedder.provider, embedder.model)
     if ci is None or not ci.rows:
         return []
-    qvec = normalise_vectors([await _embed_query(embedder, query)])[0]
+    qvec = (query_vector if query_vector is not None
+            else normalise_vectors([await _embed_query(embedder, query)])[0])
     # A vector hit with no positive similarity carries no signal; dropping it is what
     # lets a query that matches nothing come back empty instead of k arbitrary chunks.
     vec_hits = [(r, s) for r, s in ci.vector_search(np.asarray(qvec), fetch_k) if s > 0.0]
@@ -441,13 +448,28 @@ async def remaining(db: AsyncSession, index: MemoryIndexManager, client_id: str)
         "memory_sessions": await _count(MemorySessionModel),
         "memory_chunks": await _count(MemoryChunkModel),
         "memory_token_clients": await _count(MemoryTokenClientModel),
+        # P2 (design §4: facts, entities, links and the fact index go too)
+        "memory_facts": await _count(MemoryFactModel),
+        "memory_entities": await _count(MemoryEntityModel),
+        "memory_fact_entities": await _count(MemoryFactEntityModel),
+        "memory_links": await _count(MemoryLinkModel),
+        "memory_extraction_runs": await _count(MemoryExtractionRunModel),
         "index_dir_exists": index.client_dir(client_id).exists(),
-        "cache_entries": int(client_id in index.cached_client_ids()),
+        "fact_index_dir_exists": index.base_dir(client_id, "facts").exists(),
+        "cache_entries": sum(1 for k in index.cached_keys()
+                             if k == client_id or k.startswith(client_id + "/")),
     }
 
 
 def all_zero(rem: dict) -> bool:
     return not any(rem.values())
+
+
+# Every table holding a client's data, children first. remaining() counts each of them.
+DELETE_ORDER = (
+    MemoryLinkModel, MemoryFactEntityModel, MemoryFactModel, MemoryEntityModel,
+    MemoryExtractionRunModel, MemoryChunkModel, MemorySessionModel, MemoryTokenClientModel,
+)
 
 
 async def delete_client(
@@ -462,11 +484,14 @@ async def delete_client(
     still hold the verbatim text until VACUUM / WAL recycling / backup retention.
     """
     await mark_deleting(db, client_id, user_id)
-    async with index.lock(client_id):
+    async with client_write_lock(db, index, client_id):
         await get_owned_client(db, client_id, user_id)
-        index.drop_client(client_id)
-        # Grants go in the same transaction: a 'deleted' client is reachable by no token.
-        for model in (MemoryChunkModel, MemorySessionModel, MemoryTokenClientModel):
+        index.drop_client(client_id)        # chunk AND fact index (whole client dir)
+        # Children before parents (FK order). Grants go in the same transaction: a
+        # 'deleted' client is reachable by no token. The P2 tables are deleted
+        # explicitly: the client row is KEPT (tombstone), so its ON DELETE CASCADE
+        # never fires for entities / links / runs.
+        for model in DELETE_ORDER:
             await db.execute(delete(model).where(model.client_id == client_id))
         await db.execute(
             update(MemoryClientModel)
