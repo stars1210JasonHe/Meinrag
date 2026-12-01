@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +72,48 @@ async def get_current_user(
     user_id = x_user_id if x_user_id else settings.default_user
     await user_registry.ensure_exists(user_id, user_id.capitalize())
     return user_id
+
+
+def require_client_memory_enabled(settings: Settings = Depends(get_settings)) -> None:
+    """Gate for every /memory route: 404 when CLIENT_MEMORY_ENABLED is off, the same answer
+    as for a path that does not exist, so a disabled deployment exposes nothing."""
+    from fastapi import HTTPException
+
+    if getattr(settings, "client_memory_enabled", False) is not True:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+def get_client_memory_index(request: Request):
+    """The per-client memory index manager (app/memory/index.py). Deliberately not a
+    VectorStoreManager and never returned by get_vector_store / get_summary_store."""
+    from fastapi import HTTPException
+
+    index = getattr(request.app.state, "memory_index", None)
+    if index is None:
+        raise HTTPException(status_code=503, detail="Client memory index is not initialised")
+    return index
+
+
+@dataclass(frozen=True)
+class ClientScope:
+    """Which client a /memory request acts on, and as which user."""
+    client_id: str
+    user_id: str
+
+
+async def resolve_client_scope(
+    client_id: str,
+    current_user: str = Depends(get_current_user),
+) -> ClientScope:
+    """THE seam for client pinning. Every per-client /memory route takes its client_id
+    from here, never from the path directly.
+
+    P1: the path's client_id as the caller asserted it, plus X-User-Id. That is an
+    owner check, not an isolation boundary (X-User-Id is caller-supplied and defaults
+    to "admin"). A token layer replaces this function -- app.dependency_overrides or
+    editing it -- to return the client bound to the token, whatever the path says.
+    """
+    return ClientScope(client_id=client_id, user_id=current_user)
 
 
 async def get_edge_repository(db: AsyncSession = Depends(get_db)) -> EdgeRepository:
