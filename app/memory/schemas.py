@@ -2,16 +2,28 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 # Must match app.db.models.MEMORY_SOURCE_TYPES (tests/test_client_memory_api.py checks it).
 SourceType = Literal["client_conversation", "lawyer_message", "assistant_reply", "manual_note"]
 
 
+def _no_nul(v: str | None) -> str | None:
+    # PostgreSQL text cannot hold U+0000: the INSERT fails with a DataError whose
+    # message carries the bound parameters (the verbatim text). SQLite accepts it, so
+    # tests would never see that failure -- reject at validation instead.
+    if v is not None and "\x00" in v:
+        raise ValueError("must not contain NUL (U+0000) characters")
+    return v
+
+
+NoNulStr = Annotated[str, AfterValidator(_no_nul)]
+
+
 class ClientCreate(BaseModel):
-    display_name: str = Field(..., min_length=1, max_length=200)
+    display_name: NoNulStr = Field(..., min_length=1, max_length=200)
 
 
 class ClientInfo(BaseModel):
@@ -24,11 +36,11 @@ class ClientInfo(BaseModel):
 class SessionCreate(BaseModel):
     # The upper bound is settings.memory_max_session_chars, checked in the route
     # (a Field max_length cannot read settings).
-    text: str = Field(..., min_length=1)
+    text: NoNulStr = Field(..., min_length=1)
     # Whose words these are. Required: nothing may default to "client said it".
     source_type: SourceType
     occurred_at: datetime | None = None
-    source: str | None = Field(None, max_length=200)
+    source: NoNulStr | None = Field(None, max_length=200)
 
 
 class SessionSummary(BaseModel):
@@ -45,7 +57,7 @@ class SessionDetail(SessionSummary):
 
 
 class RecallRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=2000)
+    query: NoNulStr = Field(..., min_length=1, max_length=2000)
     k: int = Field(5, ge=1, le=50)
 
 
