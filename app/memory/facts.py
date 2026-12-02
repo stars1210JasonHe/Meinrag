@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable
 
 import numpy as np
@@ -36,8 +37,9 @@ from app.db.models import (
 from app.memory import service as svc
 from app.memory.embeddings import MemoryEmbedder
 from app.memory.extraction import (
-    QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor, FactRef,
-    SessionInput, ValidationReport, _ts, base_status, normalise_key, plan_supersession,
+    OPENAI_PROMPT_VERSION, QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor,
+    FactRef, OpenAIFactExtractor, SessionInput, ValidationReport, _ts, base_status, normalise_key,
+    plan_supersession,
     quote_still_valid, turn_spans, validate_candidates,
 )
 from app.memory.index import MemoryIndexManager, normalise_vectors
@@ -63,10 +65,32 @@ async def _known_subjects(db: AsyncSession, client_id: str) -> list[str]:
     return sorted({r for (r,) in rows if r})
 
 
+def _utc(dt: datetime) -> datetime:
+    """Canonical occurred_at: aware UTC (naive = UTC, as in extraction._ts). The same
+    session must give the same prompt (RECORDED AT) whether its row came from the
+    request that created it (the caller's offset) or from a later read (the DB's)."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _session_input(s: MemorySessionModel, known: list[str]) -> SessionInput:
     return SessionInput(session_id=s.session_id, text=s.text, source_type=s.source_type,
-                        occurred_at=s.occurred_at, turns=turn_spans(s.text),
+                        occurred_at=_utc(s.occurred_at), turns=turn_spans(s.text),
                         known_subjects=tuple(known))
+
+
+async def extraction_input(db: AsyncSession, client_id: str, session: MemorySessionModel,
+                           max_chars: int) -> dict:
+    """The exact chat messages OpenAIFactExtractor would send for this session if it were
+    extracted alone right now (same SessionInput, same known subjects as extract_sessions),
+    for an outside extractor (provider "submitted"). One source of truth for the prompt.
+    A session over max_chars is never sent to an extractor: too_long, no messages."""
+    if len(session.text) > max_chars:
+        return {"session_id": session.session_id, "prompt_version": OPENAI_PROMPT_VERSION,
+                "messages": [], "too_long": True}
+    known = await _known_subjects(db, client_id)
+    return {"session_id": session.session_id, "prompt_version": OPENAI_PROMPT_VERSION,
+            "messages": OpenAIFactExtractor.build_messages(_session_input(session, known)),
+            "too_long": False}
 
 
 async def extract_sessions(

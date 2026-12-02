@@ -574,7 +574,44 @@ class OpenAIFactExtractor:
         return parse_openai_payload(resp.choices[0].message.content or "")
 
 
+SUBMITTED = "submitted"
+
+
+class SubmitOnly:
+    """What get_client_memory_extractor returns under provider "submitted": a marker
+    that extraction is on but the backend never calls a model. Routes check
+    `provider == SUBMITTED` before extracting; extract() is only a backstop."""
+    provider = SUBMITTED
+    model = ""
+    version = OPENAI_PROMPT_VERSION
+
+    async def extract(self, session: SessionInput) -> ExtractionOutput:
+        raise ExtractionUnavailable("extraction is submit-only (CLIENT_MEMORY_EXTRACTION_PROVIDER=submitted)")
+
+
+class SubmittedFactExtractor:
+    """One POST .../extract-submitted request: replays the raw model replies an outside
+    script obtained with the exact OpenAIFactExtractor prompt (build_messages). Each reply
+    goes through parse_openai_payload, i.e. it is treated EXACTLY like an OpenAI reply;
+    validate_candidates and supersession then run as for any extractor. Nothing in the
+    reply is trusted beyond what the OpenAI path trusts."""
+    provider = SUBMITTED
+
+    def __init__(self, model: str, version: str, payloads: dict[str, str]):
+        self.model = model
+        self.version = version
+        self._payloads = payloads
+
+    async def extract(self, session: SessionInput) -> ExtractionOutput:
+        payload = self._payloads.get(session.session_id)
+        if payload is None:            # the route only passes sessions it has a payload for
+            raise KeyError("no submitted payload for this session")
+        return parse_openai_payload(payload)
+
+
 def build_extractor(settings: Settings) -> FactExtractor:
+    if settings.client_memory_extraction_provider == SUBMITTED:
+        return SubmitOnly()
     model = settings.client_memory_extraction_model.strip()
     if not model:
         raise ExtractionUnavailable("no extraction model configured (CLIENT_MEMORY_EXTRACTION_MODEL)")
@@ -588,8 +625,9 @@ def build_extractor(settings: Settings) -> FactExtractor:
 def get_client_memory_extractor(
     request: Request, settings: Settings = Depends(get_settings),
 ) -> FactExtractor | None:
-    """None when extraction is off. Enabled without a model -> 503, loudly (the settings
-    validator refuses that at startup too; this is the backstop)."""
+    """None when extraction is off; a SubmitOnly marker under provider "submitted".
+    Enabled without a model (openai/fake) -> 503, loudly (the settings validator refuses
+    that at startup too; this is the backstop)."""
     if not settings.client_memory_extraction_enabled:
         return None
     try:

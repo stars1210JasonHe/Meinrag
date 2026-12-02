@@ -350,10 +350,21 @@ class Settings(BaseSettings):
     client_memory_extraction_enabled: bool = False
     # "openai" = OpenAI chat completions (openai_api_key). "fake" = the deterministic
     # rule-based extractor in app/memory/extraction.py: no network, for smoke tests.
-    client_memory_extraction_provider: Literal["openai", "fake"] = "openai"
+    # "submitted" = the backend makes NO extraction call: an outside script fetches
+    # GET .../sessions/{id}/extraction-input (the exact prompt the OpenAI extractor
+    # sends), runs a model itself (e.g. `claude -p`) and POSTs the raw JSON reply to
+    # POST .../extract-submitted, which goes through the same parse + quote check +
+    # attribution + supersession as an OpenAI reply. POST .../extract and extraction
+    # on session add are off in this mode.
+    client_memory_extraction_provider: Literal["openai", "fake", "submitted"] = "openai"
     # NO DEFAULT on purpose: which model extracts is undecided. Enabled + empty = refused
-    # at startup (validator below) and again per request.
+    # at startup (validator below) and again per request -- except with "submitted",
+    # where the submitter names its model in each request.
     client_memory_extraction_model: str = ""
+    # POST .../extract-submitted limits: sessions per request (over -> 422) and
+    # characters per submitted payload (over -> 413).
+    client_memory_submit_max_sessions: int = Field(50, ge=1)
+    client_memory_submit_max_payload_chars: int = Field(200_000, ge=1)
     client_memory_extraction_timeout_s: float = Field(120.0, gt=0)
     # Sessions longer than this are not sent to the extractor (counted as
     # 'session_too_long'); no splitting in P2.
@@ -457,7 +468,9 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"CLIENT_MEMORY_RERANK_PROVIDER={self.client_memory_rerank_provider!r} is not "
                 "implemented; only 'none' is available for client memory.")
-        if self.client_memory_extraction_enabled and not self.client_memory_extraction_model.strip():
+        if (self.client_memory_extraction_enabled
+                and self.client_memory_extraction_provider != "submitted"
+                and not self.client_memory_extraction_model.strip()):
             raise ValueError(
                 "CLIENT_MEMORY_EXTRACTION_ENABLED=true requires CLIENT_MEMORY_EXTRACTION_MODEL. "
                 "There is deliberately no default extraction model.")
