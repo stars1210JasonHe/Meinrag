@@ -69,8 +69,25 @@ phone, and follows the system light/dark setting.
     the chunk's `start_char`/`end_char` when they check out, otherwise a substring
     search.
 
-  There are no create, add or delete routes. Recall is a POST, so the query never appears
-  in a URL or an access log.
+  From 0.3.0 (backend P2, PR #36) each client also has tabs:
+  - **事实** (facts): type, speaker role, stated date, status (active / superseded / open /
+    done). Supersession is shown as a chain, newest first, with the stored reason (taken
+    from the graph's `supersedes` edges). Clicking a fact opens its session with the
+    verbatim quote highlighted (same offset conversion and substring fallback as recall).
+  - **时间线** (fact timeline): ordered as the backend orders it, with the date basis the
+    backend reports (`event_date` or `stated_at`).
+  - **待办** (open items): open to-dos and their due dates.
+  - **关系图** (graph): an SVG built with `createElementNS` from the `<svg>` element's own
+    namespace; facts on an inner ring, entities on an outer ring with radial labels. No
+    library, no iteration. Clicking a node shows its facts.
+  - A recall mode switch: 原文检索 (`/recall`) or 检索 C (`/recall-c`, arm C).
+
+  No facts yet (extraction not run, or switched off), or a 404 from a P2 route (memory or
+  P2 not enabled on the backend), shows 尚未抽取事实 instead of an error.
+
+  There are no create, add, delete or extract routes: the backend's `POST .../extract` is a
+  write (it runs the LLM extractor) and the viewer has no route to it. Recall and recall-c
+  are POSTs, so the query never appears in a URL or an access log.
 - **Data routes.**
 
   | Route | Audit tool name |
@@ -79,6 +96,13 @@ phone, and follows the system light/dark setting.
   | `GET /ui/api/clients/{id}/sessions` | `ui_list_sessions` (returns the client and its sessions) |
   | `GET /ui/api/clients/{id}/sessions/{sid}` | `ui_get_session` |
   | `POST /ui/api/clients/{id}/recall` `{"query", "k"}` | `ui_recall` |
+  | `GET /ui/api/clients/{id}/facts` | `ui_facts` |
+  | `GET /ui/api/clients/{id}/timeline` | `ui_timeline` |
+  | `GET /ui/api/clients/{id}/open-items` | `ui_open_items` |
+  | `GET /ui/api/clients/{id}/graph` | `ui_graph` |
+  | `POST /ui/api/clients/{id}/recall-c` `{"query", "k"?}` | `ui_recall_c` (no `k` = backend default) |
+
+  The P2 GETs forward no query parameters.
 
   The audit line format is the same as for the MCP tools, with no text, query, name or
   token.
@@ -180,6 +204,17 @@ The real ASGI app runs (auth middleware + FastMCP streamable HTTP) with an
   - a leak sweep with a positive control;
   - the XSS payloads are rendered through `tests/ui_dom_check.js` (needs `node`; the test
     is skipped without it locally and required under `CI`), with a positive control.
+- viewer P2 (`tests/test_ui_p2.py`, `tests/ui_dom_check_p2.js`):
+  - the exact route table (no `extract`, nothing new public), no write methods;
+  - 401 with 0 backend calls, byte-exact header pass-through, bad ids refused with 0 calls,
+    a foreign client's 404 passed on as the fixed message;
+  - one audit line per call with no fact text, quote, entity name, reason, query or token
+    (positive control included);
+  - payloads in fact text, quotes, entity names and aliases, reasons, dates and enum fields
+    rendered as text in a fake DOM that throws on `innerHTML`;
+  - the fact highlight picks the right copy of a repeated quote after astral characters;
+  - the graph layout for 0, 1, 100 and 60 + 30 nodes: every node and label inside the
+    viewBox, no two nodes overlapping.
 
 ## Docker
 

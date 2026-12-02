@@ -68,3 +68,43 @@ input, select { border: 1px solid var(--line); background: var(--card); border-r
   font-family: inherit; font-size: 15px; line-height: 1.75;
 }
 mark.hit-mark { background: var(--mark); color: inherit; border-radius: 3px; }
+
+/* ── P2 views: facts, fact timeline, open items, graph ── */
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 16px 0 8px; border-bottom: 1px solid var(--line); }
+.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 10px; }
+.tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+.facts, .chain { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
+.chain { border-left: 3px solid var(--line); padding-left: 8px; }
+.fact-btn {
+  width: 100%; text-align: left; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+}
+.fact-btn:hover { border-color: var(--accent); }
+.fact.older .fact-btn { opacity: 0.75; }
+.fact-head { display: flex; flex-wrap: wrap; gap: 4px 10px; width: 100%; align-items: baseline; }
+.fact-text { width: 100%; overflow-wrap: anywhere; }
+.quote { width: 100%; font-size: 13px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ftype, .role { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.badge { font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; overflow-wrap: anywhere; }
+.badge.s-active { border-color: var(--l-client); color: var(--l-client); }
+.badge.s-superseded { color: var(--muted); text-decoration: line-through; }
+.badge.s-open { border-color: var(--l-assist); color: var(--l-assist); }
+.badge.s-done { border-color: var(--l-lawyer); color: var(--l-lawyer); }
+.badge.s-via { border-color: var(--l-note); color: var(--l-note); }
+.chain-step { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); padding-left: 8px; }
+.reason { overflow-wrap: anywhere; }
+.tl-when, .due { display: flex; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
+.basis { font-weight: normal; color: var(--muted); }
+.sub-h { font-size: 15px; margin: 16px 0 8px; overflow-wrap: anywhere; }
+svg.graph { display: block; width: 100%; height: auto; max-width: 760px; margin: 8px auto; }
+.graph .edge-mention { stroke: var(--line); stroke-width: 1; }
+.graph .edge-super { stroke: var(--l-assist); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.graph .node { cursor: pointer; }
+.graph .node:focus { outline: none; }
+.graph .node:focus circle, .graph .node:hover circle { stroke: var(--fg); stroke-width: 2; }
+.graph .n-entity circle { fill: var(--l-lawyer); }
+.graph .n-fact circle { fill: var(--l-client); }
+.graph .n-fact.s-superseded circle { fill: var(--l-other); }
+.graph .n-fact.s-open circle { fill: var(--l-assist); }
+.graph .n-fact.s-done circle { fill: var(--l-note); }
+.graph .n-label { fill: var(--fg); font-size: 12px; }
