@@ -19,7 +19,10 @@ touches them. This router must never be added to frontend/nginx.conf.
 
 No LLM, no query expansion, no web search, no hosted rerank anywhere in P1.
 P2: the ONLY LLM call is fact extraction (CLIENT_MEMORY_EXTRACTION_ENABLED, default
-off), made on session add and on POST .../extract. All other P2 routes are read-only.
+off), made on session add and on POST .../extract. Under provider "submitted" the
+backend makes no LLM call at all: GET .../sessions/{id}/extraction-input hands out the
+exact prompt, and POST .../extract-submitted takes the outside model's raw replies
+through the same validation. All other P2 routes are read-only.
 Nothing is written to chat_sessions / chat_messages.
 
 Errors: every route runs inside _MemoryRoute, which turns any exception that is not
@@ -48,10 +51,14 @@ from app.memory import service as svc
 from app.memory.embeddings import (
     MemoryEmbedder, MemoryEmbeddingUnavailable, get_client_memory_embedder,
 )
-from app.memory.extraction import ExtractionFailed, FactExtractor, get_client_memory_extractor
+from app.memory.extraction import (
+    OPENAI_PROMPT_VERSION, SUBMITTED, ExtractionFailed, FactExtractor, SubmittedFactExtractor,
+    get_client_memory_extractor,
+)
 from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
-    ClientCreate, ClientInfo, DeleteResponse, ExtractionOutcome, ExtractionReport, FactStatus,
+    ClientCreate, ClientInfo, DeleteResponse, ExtractionInput, ExtractionOutcome,
+    ExtractionReport, ExtractSubmittedRequest, FactStatus,
     FactsResponse, FactType, FullTextResponse, GraphResponse, OpenItemsResponse, RecallCRequest,
     RecallCResponse, RecallHit, RecallRequest, RecallResponse,
     SessionCreate, SessionCreated, SessionDetail, SessionSummary, TimelineResponse,
@@ -191,6 +198,8 @@ async def add_session(
     # outcome says "failed" (class name only) and POST .../extract can be retried.
     if extractor is None:
         outcome = ExtractionOutcome(status="disabled")
+    elif extractor.provider == SUBMITTED:
+        outcome = ExtractionOutcome(status="submit_only")
     else:
         try:
             rep = await fx.extract_sessions(
@@ -314,12 +323,96 @@ async def extract(
     """(Re)extract every session of the client. Idempotent: each session's facts are
     replaced, and supersession is recomputed over all of the client's facts."""
     await _active(db, scope)
-    if extractor is None:
-        raise HTTPException(status_code=409,
-                            detail="Fact extraction is disabled (CLIENT_MEMORY_EXTRACTION_ENABLED)")
+    _require_extraction(extractor)
+    if extractor.provider == SUBMITTED:
+        raise HTTPException(status_code=409, detail=_SUBMIT_ONLY)
     try:
         rep = await fx.extract_sessions(db, index, embedder, extractor, client_id=scope.client_id,
                                         user_id=scope.user_id, session_ids=None,
+                                        **_extract_kwargs(settings))
+    except Exception as e:
+        raise _http(e) from None
+    return ExtractionReport(**rep)
+
+
+_EXTRACTION_DISABLED = "Fact extraction is disabled (CLIENT_MEMORY_EXTRACTION_ENABLED)"
+_SUBMIT_ONLY = ("Fact extraction is submit-only (CLIENT_MEMORY_EXTRACTION_PROVIDER=submitted): "
+                "POST .../extract-submitted with the model's replies to .../extraction-input")
+_SESSION_NOT_FOUND = "Session not found"
+
+
+def _require_extraction(extractor: FactExtractor | None) -> None:
+    if extractor is None:
+        raise HTTPException(status_code=409, detail=_EXTRACTION_DISABLED)
+
+
+@router.get("/clients/{client_id}/sessions/{session_id}/extraction-input",
+            response_model=ExtractionInput)
+async def extraction_input(
+    session_id: str,
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    extractor: FactExtractor | None = Depends(get_client_memory_extractor),
+):
+    """The exact messages the OpenAI extractor would send for this session (system prompt
+    + user message, known subjects as extract_sessions computes them), so an outside
+    extractor (provider "submitted") runs the SAME prompt. Any provider; extraction must
+    be enabled. too_long -> no messages: such a session is never extracted."""
+    await _active(db, scope)
+    _require_extraction(extractor)
+    s = await svc.get_session(db, scope.client_id, session_id)
+    if s is None:
+        raise HTTPException(status_code=404, detail=_SESSION_NOT_FOUND)
+    return ExtractionInput(**await fx.extraction_input(
+        db, scope.client_id, s, settings.client_memory_extraction_max_chars))
+
+
+@router.post("/clients/{client_id}/extract-submitted", response_model=ExtractionReport)
+async def extract_submitted(
+    body: ExtractSubmittedRequest,
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    embedder: MemoryEmbedder = Depends(get_client_memory_embedder),
+    index: MemoryIndexManager = Depends(get_client_memory_index),
+    extractor: FactExtractor | None = Depends(get_client_memory_extractor),
+):
+    """(Re)extract the given sessions from model replies produced OUTSIDE the backend.
+    Each payload is the raw reply to that session's extraction-input and is handled
+    exactly like an OpenAI reply: parse_openai_payload -> quote check + attribution +
+    type rules -> supersession over all of the client's facts -> write. The facts record
+    provider "submitted", the submitter's model name and the prompt version. Only under
+    provider "submitted"; the prompt version must be the current one."""
+    await _active(db, scope)
+    _require_extraction(extractor)
+    if extractor.provider != SUBMITTED:
+        raise HTTPException(status_code=409, detail=(
+            "Submitted extraction is off: CLIENT_MEMORY_EXTRACTION_PROVIDER is "
+            f"{extractor.provider!r}, not 'submitted'"))
+    if len(body.payloads) > settings.client_memory_submit_max_sessions:
+        raise HTTPException(status_code=422, detail=(
+            f"{len(body.payloads)} sessions; the limit is {settings.client_memory_submit_max_sessions} "
+            "(CLIENT_MEMORY_SUBMIT_MAX_SESSIONS)"))
+    over = sum(1 for p in body.payloads.values() if len(p) > settings.client_memory_submit_max_payload_chars)
+    if over:
+        raise HTTPException(status_code=413, detail=(
+            f"{over} payload(s) over {settings.client_memory_submit_max_payload_chars} characters "
+            "(CLIENT_MEMORY_SUBMIT_MAX_PAYLOAD_CHARS)"))
+    if body.prompt_version != OPENAI_PROMPT_VERSION:
+        raise HTTPException(status_code=409, detail=(
+            f"Stale prompt: prompt_version must be {OPENAI_PROMPT_VERSION!r}; "
+            "fetch .../extraction-input again"))
+    # Every session must be this client's. One answer for "another client's" and "does
+    # not exist", and no id in it: nothing about other clients' sessions is revealed.
+    own = {s.session_id for s in await svc.list_sessions(db, scope.client_id)}
+    if not set(body.payloads) <= own:
+        raise HTTPException(status_code=404, detail=_SESSION_NOT_FOUND)
+    submitted = SubmittedFactExtractor(model=body.model, version=body.prompt_version,
+                                       payloads=body.payloads)
+    try:
+        rep = await fx.extract_sessions(db, index, embedder, submitted, client_id=scope.client_id,
+                                        user_id=scope.user_id, session_ids=list(body.payloads),
                                         **_extract_kwargs(settings))
     except Exception as e:
         raise _http(e) from None

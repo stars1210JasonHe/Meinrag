@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 # Must match app.db.models.MEMORY_SOURCE_TYPES (tests/test_client_memory_api.py checks it).
 SourceType = Literal["client_conversation", "lawyer_message", "assistant_reply", "manual_note"]
@@ -129,9 +129,42 @@ class ExtractionReport(BaseModel):
 
 
 class ExtractionOutcome(BaseModel):
-    status: Literal["ok", "disabled", "failed"]
+    # submit_only: provider "submitted" -- the backend makes no extraction call; an
+    # outside extractor posts its reply to POST .../extract-submitted.
+    status: Literal["ok", "disabled", "failed", "submit_only"]
     report: ExtractionReport | None = None
     error: str | None = None         # exception class name only
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user"]
+    content: str
+
+
+class ExtractionInput(BaseModel):
+    """GET .../sessions/{session_id}/extraction-input: the exact messages the OpenAI
+    extractor would send for this session (OpenAIFactExtractor.build_messages)."""
+    session_id: str
+    prompt_version: str
+    messages: list[ChatMessage]      # empty when too_long
+    too_long: bool                   # len(text) > CLIENT_MEMORY_EXTRACTION_MAX_CHARS
+
+
+class ExtractSubmittedRequest(BaseModel):
+    """POST .../extract-submitted. `payloads` maps session_id -> the model's RAW reply
+    (the JSON text it returned for that session's extraction-input). The session and
+    payload limits are settings (CLIENT_MEMORY_SUBMIT_MAX_SESSIONS / _MAX_PAYLOAD_CHARS),
+    checked in the route."""
+    model: NoNulStr = Field(..., min_length=1, max_length=100)
+    prompt_version: NoNulStr = Field(..., min_length=1, max_length=100)
+    payloads: dict[str, NoNulStr] = Field(..., min_length=1)
+
+    @field_validator("model")
+    @classmethod
+    def _model_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("model must not be blank")
+        return v.strip()
 
 
 class SessionCreated(SessionSummary):
