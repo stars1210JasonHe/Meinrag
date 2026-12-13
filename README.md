@@ -6,7 +6,7 @@ Upload a corpus, browse it visually, ask questions in natural language, and get 
 
 ![Tests](https://github.com/stars1210JasonHe/Meinrag/actions/workflows/test.yml/badge.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Python](https://img.shields.io/badge/python-3.13+-blue.svg)
+![Python](https://img.shields.io/badge/python-3.12+-blue.svg)
 ![React](https://img.shields.io/badge/react-19+-blue.svg)
 
 ---
