@@ -107,7 +107,7 @@ class TestIndexManager:
         assert mgr.cached_client_ids() == [_cid(3)]            # control: evicted once released
 
 
-# ─── crash-recovery scope (Fermat P3-2) ──────────────────────────────────────
+# ─── crash-recovery scope (review item P3-2) ──────────────────────────────────────
 def _plant_prev(parent: Path, marker: str, files=("index.faiss", "chunks.json", "meta.json")):
     d = parent / ".prev-999-orphan"
     d.mkdir(parents=True)
@@ -141,7 +141,7 @@ class TestRecoveryScope:
         assert ci is not None and ci.rows[0]["text"] == "B的内容"
 
     def test_control_shared_parent_layout_does_adopt(self, tmp_path):
-        # Fermat's control on the MAIN store class: FAISSStoreManager persists to
+        # Control on the MAIN store class: FAISSStoreManager persists to
         # <arg>/faiss and recovers from <arg>/.prev-*, so two clients whose persist
         # dirs sit flat under one parent adopt each other's orphan. This is why the
         # memory index does not use it that way.

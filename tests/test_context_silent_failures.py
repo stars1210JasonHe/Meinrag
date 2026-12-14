@@ -1,4 +1,4 @@
-"""Silent failures on the context-budget path (Gauss 2026-09-02 report, items G1/G2/G3/G12).
+"""Silent failures on the context-budget path (2026-09-02 review, items G1/G2/G3/G12).
 
 Each test names the failure it guards against. They were run against the unpatched
 code first: G1, G2 and G12 fail there, which is the proof they can fail.
