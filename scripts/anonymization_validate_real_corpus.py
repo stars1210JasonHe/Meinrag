@@ -18,7 +18,7 @@ without per-row plaintext, redact the CSVs after spot-checking.
 
 Usage:
     uv run python scripts/anonymization_validate_real_corpus.py \\
-        --corpus "\\\\100.85.155.22\\homes\\贺富强\\杂项" \\
+        --corpus /path/to/a/private/corpus \\
         --output tmp/anon_validation/ \\
         --limit 10
 """

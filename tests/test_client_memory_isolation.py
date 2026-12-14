@@ -179,7 +179,7 @@ def test_controls_for_routes_without_document_text(app_ctx):
 # (UnicodeDecodeError, observed 2026-12-01). Pre-existing, unrelated to client memory;
 # the production container's default is UTF-8.
 
-# ─── the process-global BM25 cache (Fermat P1-2), both orders ────────────────
+# ─── the process-global BM25 cache (review item P1-2), both orders ────────────────
 # OBSERVED: retrieve_and_rank runs its BM25 arm only for a SCOPED query (doc_ids set,
 # retrieval.py:1858-1860). An unscoped /query never reads or fills the cache, so each
 # order is checked twice: unscoped (as specified) and scoped (where the arm runs, so the
@@ -228,7 +228,7 @@ def test_query_then_recall_then_query(app_ctx):
 
 
 def test_control_a_contaminated_bm25_cache_would_be_seen_by_query(app_ctx):
-    """Simulates the failure Fermat predicted -- client chunks in the global BM25 cache
+    """Simulates the failure predicted in review -- client chunks in the global BM25 cache
     under a key /query will look up -- and checks /query then shows the marker, so the
     two tests above can see contamination if it ever happens."""
     from langchain_community.retrievers import BM25Retriever

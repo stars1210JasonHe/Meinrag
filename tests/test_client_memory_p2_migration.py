@@ -4,7 +4,7 @@ and the migrated schema matches the ORM.
 The repository's FULL chain cannot run on SQLite (an older revision uses a
 PostgreSQL-only ALTER COLUMN), so this builds the pre-P2 schema from the ORM, stamps it
 at a7d3e9f1c2b4, and runs only the P2 revision. The full chain on PostgreSQL is a NAS
-test (Neo): `alembic upgrade head`, `alembic downgrade a7d3e9f1c2b4`, `alembic upgrade head`.
+test: `alembic upgrade head`, `alembic downgrade a7d3e9f1c2b4`, `alembic upgrade head`.
 """
 from __future__ import annotations
 
