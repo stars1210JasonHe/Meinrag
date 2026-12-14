@@ -7,7 +7,11 @@ correctness + groundedness scoring. Outputs a markdown report.
 
 Usage: uv run python scripts/test_dev_credibility.py
        uv run python scripts/test_dev_credibility.py --json
-       (requires backend running on :8000 and OPENAI_API_KEY in env)
+       uv run python scripts/test_dev_credibility.py --queries scripts/queries/physics_openstax_v3.json \
+           --backend http://localhost:8000 --user demo --report data/test_queries/physics_report.md
+       (requires a running backend and OPENAI_API_KEY in env)
+
+--queries: a JSON file {"queries": [...]} in the same shape as QUERIES below; default = the built-in set.
 
 --json: emit a single-line JSON summary to stdout after the normal output.
 """
@@ -410,6 +414,7 @@ def write_report(results: list[dict]) -> None:
 
 
 def main() -> None:
+    global BACKEND, USER_ID, REPORT_PATH, QUERIES
     parser = argparse.ArgumentParser(
         description="Run dev-corpus credibility benchmark against the live backend.",
     )
@@ -422,7 +427,21 @@ def main() -> None:
             "Format: {correct_count, total, per_query: [{id, correct}, ...]}"
         ),
     )
+    parser.add_argument("--queries", help="JSON file with {\"queries\": [...]} (default: built-in set)")
+    parser.add_argument("--backend", default=None, help=f"backend base URL (default {BACKEND})")
+    parser.add_argument("--user", default=None, help=f"X-User-Id to query as (default {USER_ID})")
+    parser.add_argument("--report", default=None, help=f"report path (default {REPORT_PATH})")
     args = parser.parse_args()
+
+    if args.backend:
+        BACKEND = args.backend.rstrip("/")
+    if args.user:
+        USER_ID = args.user
+    if args.report:
+        REPORT_PATH = Path(args.report)
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if args.queries:
+        QUERIES = json.loads(Path(args.queries).read_text(encoding="utf-8"))["queries"]
 
     settings = Settings()
     llm = create_chat_model(settings)
@@ -462,6 +481,17 @@ def main() -> None:
     print(f"  Correct:    {correct_n}/{n}")
     print(f"  Grounded:   {grounded_n}/{n}")
     print(f"  Calibrated: {calibrated_n}/{n}")
+    # "Correct" above counts calibration-type queries as correct by definition (see evaluate()).
+    # The answerable-only count is the one to quote.
+    calib_types = ("ambiguous", "impossible", "wrong-domain")
+    answerable = [r for r in results if r.get("type") not in calib_types]
+    calib = [r for r in results if r.get("type") in calib_types]
+    print(f"  Answerable: correct {sum(1 for r in answerable if r.get('correct'))}/{len(answerable)}, "
+          f"grounded {sum(1 for r in answerable if r.get('grounded'))}/{len(answerable)}; "
+          f"calibration queries passed {sum(1 for r in calib if r.get('calibrated'))}/{len(calib)}")
+    lat = sorted(r["latency_ms"] for r in results if r.get("latency_ms") is not None)
+    if lat:
+        print(f"  Latency /query: median {lat[len(lat) // 2]} ms, max {lat[-1]} ms (n={len(lat)})")
 
     # --json: emit a structured summary line that the regression driver can parse.
     # "correct" is True for every result — including calibration-type queries where

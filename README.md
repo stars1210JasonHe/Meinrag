@@ -9,6 +9,10 @@ Upload a corpus, browse it visually, ask questions in natural language, and get 
 ![Python](https://img.shields.io/badge/python-3.12+-blue.svg)
 ![React](https://img.shields.io/badge/react-19+-blue.svg)
 
+![Demo: ask a question in Chat, get an answer with a numbered citation, click the source and the PDF opens at the cited page](media/demo.gif)
+
+*Demo corpus: OpenStax* University Physics Volume 3 *(CC BY 4.0, [attribution below](#demo-corpus-and-attribution)). Measured accuracy, cost and latency on it: [Evaluation on the demo corpus](#evaluation-on-the-demo-corpus-2026-12-14).*
+
 ---
 
 ## What's in the box
@@ -446,16 +450,17 @@ Honesty up front before you deploy this anywhere.
 ### Costs (you will burn LLM credits)
 
 - **OpenAI key is required** — embeddings always go through OpenAI even if `LLM_PROVIDER=openrouter`.
-- **Per-chunk summaries are on by default** (`SUMMARY_ENABLED=true`). Uploading a 20-page PDF produces ~40-80 `gpt-4o-mini` summary calls plus embedding calls. Building a 20-doc corpus typically costs **$0.10-$0.50**.
-- **Each query** costs roughly **$0.01-$0.05** depending on context length and whether the router fires.
-- The credibility benchmark (`scripts/test_dev_credibility.py`) makes ~14 query calls + ~42 LLM-judge calls per run — budget ~$0.10 per benchmark run.
+- **Per-chunk summaries are on by default** (`SUMMARY_ENABLED=true`): about one `gpt-4o-mini` call per chunk, plus embedding calls. Measured on the demo corpus (536 pages of English text, base install): 1,661 chunks, 3,354 API calls, **$0.122** in total ($0.101 chat, $0.021 embeddings), so about **$0.005 per 20 pages**.
+- **Each query** cost **$0.0005 on average** on the demo corpus (14 queries, $0.0067 in total, `gpt-4o-mini`, default settings). A larger chat model, longer contexts, the re-ranker or the router (on by default from 15 documents; the demo corpus has 11) cost more.
+- The credibility benchmark (`scripts/test_dev_credibility.py`) makes one query per question plus two LLM-judge calls per answerable question. Measured: **$0.008** for the 14-question physics set.
+- How these were measured: a local proxy between the backend and OpenAI logged the `usage` field OpenAI returns with each response (for streamed answers, the final usage event), priced at `gpt-4o-mini` $0.15/$0.60 and `text-embedding-3-small` $0.02 per million tokens. Dated 2026-12-14; prices change.
 
 If you want to keep costs minimal during exploration: set `SUMMARY_ENABLED=false`, lower `RETRIEVAL_TOP_K`, and disable the router with `ROUTER_ENABLED=false`.
 
 ### Hardware
 
 - **Docling models are ~2 GB** and download on first PDF upload. The `docling_cache` volume in the prod compose persists them; subsequent boots are fast.
-- **FAISS is in-process** — the index lives in the backend's memory and persists to a local file. Implication: you cannot horizontally scale the backend, and large corpora (>10k chunks) will slow startup. Switch to `VECTOR_STORE=chroma` for production.
+- **FAISS is in-process** — the index lives in the backend's memory and persists to a local file. Implication: you cannot horizontally scale the backend, and large corpora (>10k chunks) will slow startup. Switch to `VECTOR_STORE=chroma` for production. For scale: the demo corpus (1,661 chunks) takes 23 MB on disk for the two FAISS indexes (raw chunks + summaries).
 - **No GPU required.** All LLM + embedding work happens via OpenAI's API. The cross-encoder re-ranker (`RERANK_PROVIDER=cross-encoder`) runs on CPU; expect ~200ms latency per query.
 
 ### Security
@@ -504,6 +509,31 @@ uv run python scripts/test_dev_credibility.py
 
 Useful before changing prompts, swapping models, or shipping retrieval changes — vendor "no regression" claims don't always survive your specific corpus.
 
+To run it on your own question set: `--queries <file.json>` (same shape as the built-in list, wrapped in `{"queries": [...]}`), plus `--backend`, `--user` and `--report`. The summary prints the answerable-only counts separately, because the overall "Correct" line counts the calibration questions as correct by definition.
+
+### Evaluation on the demo corpus (2026-12-14)
+
+- **Corpus:** OpenStax *University Physics Volume 3*, 11 chapters, one PDF per chapter (536 pages, 1.22M characters) → 1,661 chunks. Per-chapter provenance: [`evaluation/demo-corpus/MANIFEST.tsv`](evaluation/demo-corpus/MANIFEST.tsv).
+- **Setup:** commit `05ae0b6`, base install (PyPDF loader, no docling), SQLite + FAISS, `gpt-4o-mini` + `text-embedding-3-small`, every other setting at its default. With no scope selected BM25 does not run (hybrid search applies to scoped queries only) and the re-ranker is off, so these answers come from dense retrieval over chunks plus summaries.
+- **Questions:** [`scripts/queries/physics_openstax_v3.json`](scripts/queries/physics_openstax_v3.json), 14 in total: 11 the book answers (7 fact, 2 numeric, 1 synthesis, 1 overview) and 3 it cannot (two 2022 events, one tax question). Every expected term was checked against the extracted chapter text before the first run, and the three unanswerable topics were checked absent from all 11 chapters.
+- **Full report:** [`evaluation/demo-corpus/eval_report_2026-12-14.md`](evaluation/demo-corpus/eval_report_2026-12-14.md) (answers, sources and judge reasons).
+
+| measure | result |
+|---|---|
+| answerable questions answered correctly (LLM judge) | 11/11 |
+| answers grounded in the cited chunks (LLM judge) | 10/11; the miss is a judge error, see below |
+| unanswerable questions declined ("The provided documents do not contain information about this topic") | 3/3 |
+| latency per query, client-side, median / max | 3.8 s / 5.8 s |
+| cost per query | $0.0005 average |
+
+Two full runs gave the same counts.
+
+The one "not grounded" verdict is wrong. The answer says the product of the position and momentum uncertainties is at least one-half of ħ; the judge said the sources give ħ. The book's own sentence is "can never be less than one-half of the reduced Planck constant", but the equation under it comes out of the PDF as a bare "ℏ", and that misled the judge.
+
+**What this shows about the base install:** the default PDF loader drops most of the content of equations. The hydrogen ground-state energy (13.6 eV), for example, appears nowhere in the extracted text of Chapter 8. Questions whose answer exists only inside an equation will fail. The optional docling loader was not measured here.
+
+Limits of this evaluation: 14 questions, written by the person who ran the setup; the judge is the same model family as the answerer; one corpus, in English.
+
 ### Code patterns
 
 - All vector store implementations must implement `VectorStoreManager` ABC (including `similarity_search_with_filter` and `get_all_documents`).
@@ -521,9 +551,20 @@ PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. TL;DR
 
 ---
 
+## Demo corpus and attribution
+
+The demo GIF and the evaluation above use:
+
+> OpenStax, *University Physics Volume 3*, Rice University, 2016/2021, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+- **Changes:** we split the book into one PDF per chapter (Chapters 1–11) and dropped the cover, the front matter, the appendices, the answer key and the index. Chapter text is unchanged.
+- **Which edition, and why CC BY:** OpenStax changed this book's licence to CC BY-NC-SA 4.0 on 2026-03-19. We use an official OpenStax PDF published before that date, archived by the Wayback Machine, whose copyright page (p.4) reads: "©2021 Rice University. Textbook content produced by OpenStax is licensed under a Creative Commons Attribution 4.0 International License (CC BY 4.0)." CC licences cannot be withdrawn for copies already released under them. The snapshot URL, its timestamp, the source PDF's sha256 and that sentence are recorded per chapter in [`evaluation/demo-corpus/MANIFEST.tsv`](evaluation/demo-corpus/MANIFEST.tsv).
+- The chapter PDFs themselves are not in this repository. To rebuild them, download the PDF at the snapshot URL (the 14-digit part of the URL is the Wayback timestamp, e.g. `20260227102237` = 2026-02-27 10:22:37 UTC), check it against `source_pdf_sha256`, and cut it at the `source_pages` ranges. The `sha256` column is the hash of our own chapter file; a re-cut with a different PDF tool may not match it byte for byte.
+- OpenStax and Rice University do not endorse this project. The OpenStax name, logo and book covers are trademarks and are not used here.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The MIT licence covers the code; the demo corpus is under its own licence above.
 
 ---
 
