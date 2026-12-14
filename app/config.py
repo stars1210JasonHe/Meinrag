@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     # context in general corpora. Legal deployments set this true to remove PDF
     # extraction artifacts (a paragraph emitted twice).
     dedup_chunks_enabled: bool = False
+    # .txt / .md uploads are read as UTF-8 (a leading BOM is dropped) on every host.
+    # A file that is not valid UTF-8 is rejected with a 422 rather than guessed at,
+    # because a wrong guess indexes garbled text without any error. To accept legacy
+    # files anyway, list encodings to try next, in order, comma-separated, e.g.
+    # "gb18030" for files saved by Chinese-locale Windows tools. Empty = UTF-8 only.
+    text_fallback_encodings: str = ""
     # Chunking
     chunk_size: int = 1000
     chunk_overlap: int = 200

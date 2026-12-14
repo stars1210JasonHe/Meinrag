@@ -24,14 +24,51 @@ from app.config import Settings, ParseMode, table_chunk_cap
 
 logger = logging.getLogger(__name__)
 
+
+class Utf8TextLoader(TextLoader):
+    """TextLoader that reads UTF-8 on every host.
+
+    LangChain's TextLoader with no encoding opens the file in the platform's
+    default codepage. On a Chinese-locale Windows host that is GBK, so every
+    UTF-8 .txt/.md upload containing non-ASCII text failed at parse with
+    UnicodeDecodeError, while the same file worked on Linux and in Docker.
+
+    A file that is not valid UTF-8 raises ValueError (the upload returns 422)
+    unless the deployment lists fallback encodings (TEXT_FALLBACK_ENCODINGS);
+    the encoding actually used is logged whenever a fallback is taken.
+    """
+
+    def __init__(self, file_path: str, fallback_encodings: tuple[str, ...] = ()):
+        super().__init__(file_path, encoding="utf-8-sig")
+        self.fallback_encodings = tuple(fallback_encodings)
+
+    def lazy_load(self):
+        raw = Path(self.file_path).read_bytes()
+        for enc in ("utf-8-sig",) + self.fallback_encodings:
+            try:
+                text = raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+            if enc != "utf-8-sig":
+                logger.warning("%s is not UTF-8; decoded with fallback encoding %s",
+                               Path(self.file_path).name, enc)
+            yield Document(page_content=text, metadata={"source": str(self.file_path)})
+            return
+        tried = ", ".join(("utf-8",) + self.fallback_encodings)
+        raise ValueError(
+            f"{Path(self.file_path).name} is not valid text in {tried}. Save it as UTF-8, "
+            f"or set TEXT_FALLBACK_ENCODINGS (e.g. gb18030) to accept other encodings."
+        )
+
+
 LOADER_MAP: dict[str, type | None] = {
     ".pdf": PyPDFLoader,
-    ".txt": TextLoader,
+    ".txt": Utf8TextLoader,
     # TextLoader, NOT UnstructuredMarkdownLoader: `unstructured` pkg was never in the
     # deployed image so every .md upload 500'd (ModuleNotFoundError, found 2026-06-11,
     # 278/280 md failed; same files as .txt ingested fine). Markdown is plain text;
     # element-aware parsing adds nothing downstream of the splitter. Zero-dependency fix.
-    ".md": TextLoader,
+    ".md": Utf8TextLoader,
     ".html": MarkdownifyHTMLLoader,
     ".htm": MarkdownifyHTMLLoader,
     ".docx": Docx2txtLoader,
@@ -119,7 +156,11 @@ class DocumentProcessor:
             raise ValueError(f"No loader available for {suffix}")
 
         logger.info(f"Loading {file_path.name} with {loader_cls.__name__}")
-        loader = loader_cls(str(file_path))
+        if loader_cls is Utf8TextLoader:
+            fallbacks = tuple(e.strip() for e in self._settings.text_fallback_encodings.split(",") if e.strip())
+            loader = loader_cls(str(file_path), fallback_encodings=fallbacks)
+        else:
+            loader = loader_cls(str(file_path))
         documents = loader.load()
 
         logger.info(f"Loaded {len(documents)} page(s), splitting into chunks")
