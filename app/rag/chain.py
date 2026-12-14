@@ -174,7 +174,7 @@ def _build_filtered_retriever(
     return RunnableLambda(_search)
 
 
-# CJK-aware BM25 tokenizer (Neo 2026-09-16, Yeqiu-approved).
+# CJK-aware BM25 tokenizer (2026-09-16).
 # langchain's default preprocess_func is text.split(). On Chinese that scores every
 # natural-language query at ZERO and returns the SAME documents as gibberish
 # (measured: 10/10 NL questions returned gibberish's top-5). Bigrams fix that:

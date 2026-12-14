@@ -3,7 +3,7 @@
 No HTTP route creates, lists or revokes tokens. Usage (DATABASE_URL from the env /
 .env as for the app, or --database-url):
 
-    python -m app.memory.tokens issue  --label cicero --owner admin
+    python -m app.memory.tokens issue  --label assistant --owner admin
     python -m app.memory.tokens grant  --token-id <id> --client <client_id>
     python -m app.memory.tokens revoke --token-id <id>
     python -m app.memory.tokens list

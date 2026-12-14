@@ -1713,7 +1713,7 @@ async def retrieve_and_rank(
     # This predates the subtag filter (#3) — collection and doc_ids scoping fail the same
     # way, so the subtag path inherited the behaviour rather than introducing it.
     #
-    # Acceptance: neo/tools/meinrag_scope_acceptance.py in the supervisor repo — six
+    # Acceptance: a scope acceptance script kept outside this repo — six
     # negative cases, each paired with a positive control, all six failing before this
     # guard existed. The original review missed this because it only exercised scopes
     # that MATCH something.
