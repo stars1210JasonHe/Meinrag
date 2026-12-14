@@ -30,7 +30,7 @@ LOADER_MAP: dict[str, type | None] = {
     # TextLoader, NOT UnstructuredMarkdownLoader: `unstructured` pkg was never in the
     # deployed image so every .md upload 500'd (ModuleNotFoundError, found 2026-06-11,
     # 278/280 md failed; same files as .txt ingested fine). Markdown is plain text;
-    # element-aware parsing adds nothing downstream of the splitter. Zero-dep fix (Neo).
+    # element-aware parsing adds nothing downstream of the splitter. Zero-dependency fix.
     ".md": TextLoader,
     ".html": MarkdownifyHTMLLoader,
     ".htm": MarkdownifyHTMLLoader,

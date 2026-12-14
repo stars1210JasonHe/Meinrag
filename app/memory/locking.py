@@ -18,7 +18,7 @@ WHAT IS TESTED WHERE
     lock + the in-lock status check, and (test_client_memory_p2_lock.py) that on a
     'postgresql' dialect the exact statement and key are emitted, first, inside the
     in-process lock. They do NOT prove cross-process exclusion.
-  - PostgreSQL (NAS, Neo): that two connections taking the lock for one client
+  - PostgreSQL (a real server): that two connections taking the lock for one client
     serialise, that different clients do not, and that commit releases it --
     run scripts/memory_advisory_lock_check.py against the real database.
   - Still NOT solved (also for P1): a second WRITER PROCESS (arq worker) would also have

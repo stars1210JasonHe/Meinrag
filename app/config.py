@@ -135,8 +135,8 @@ class Settings(BaseSettings):
     # Header-only docs: when a document reached the candidates only through its header /
     # table-of-contents chunk (【发布部门】…, 目录), embed its other chunks and add the
     # `nav_expansion_per_doc` most similar so the reranker can pick the provision. Off by
-    # default: turning it on changes answers, so it is enabled per deployment after the
-    # acceptance run (neo outputs/meinrag-version-fix-20261120). Cost: one embedding call of at
+    # default: turning it on changes answers, so it is enabled per deployment after an
+    # acceptance run on that deployment's own corpus. Cost: one embedding call of at
     # most max_docs * max_scan chunks, only on queries that hit a header.
     nav_expansion_enabled: bool = False
     nav_expansion_max_docs: int = 3
@@ -346,7 +346,7 @@ class Settings(BaseSettings):
     # Off by default. When on, every new session is extracted right after it is stored
     # (same request), and POST /memory/clients/{id}/extract re-extracts all sessions.
     # Extraction SENDS THE SESSION TEXT to the provider (design §6 D0, row "抽取"):
-    # do not enable it on real client data until Yeqiu has decided that row.
+    # do not enable it on real client data until the data owner has approved that row.
     client_memory_extraction_enabled: bool = False
     # "openai" = OpenAI chat completions (openai_api_key). "fake" = the deterministic
     # rule-based extractor in app/memory/extraction.py: no network, for smoke tests.
