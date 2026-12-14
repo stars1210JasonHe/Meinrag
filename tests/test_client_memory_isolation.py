@@ -174,10 +174,9 @@ def test_controls_for_routes_without_document_text(app_ctx):
     assert r.status_code == 200 and MARK in r.text
 
 
-# Uploaded documents are ASCII on purpose: DocumentProcessor's TextLoader opens .txt
-# with the platform default encoding, which is GBK on a Chinese-locale Windows box
-# (UnicodeDecodeError, observed 2026-12-01). Pre-existing, unrelated to client memory;
-# the production container's default is UTF-8.
+# Uploaded documents are ASCII. (Until 2026-12-14 this was required: .txt was opened in
+# the platform encoding, GBK on Chinese-locale Windows. Uploads are now read as UTF-8 on
+# every host; see tests/test_text_upload_encoding.py.)
 
 # ─── the process-global BM25 cache (review item P1-2), both orders ────────────────
 # OBSERVED: retrieve_and_rank runs its BM25 arm only for a SCOPED query (doc_ids set,

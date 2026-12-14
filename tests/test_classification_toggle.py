@@ -160,8 +160,8 @@ def test_reclassify_passes_guard_when_enabled(tmp_path, monkeypatch):
 def test_upload_applies_clean_to_chunks_when_enabled(tmp_path, monkeypatch):
     """TEXT_CLEAN_ENABLED → clean() is applied to every chunk before embedding.
     (Chinese-noise correctness is covered by tests/test_legal_text_clean.py; here
-    we prove the WIRING via a spy + English text, avoiding the Windows TextLoader
-    GBK-vs-UTF8 artifact on Chinese .txt — irrelevant to the .docx prod path.)"""
+    we prove the WIRING via a spy + English text. Encoding of .txt uploads is covered
+    by tests/test_text_upload_encoding.py.)"""
     monkeypatch.setenv("TEXT_CLEAN_ENABLED", "true")
     monkeypatch.setenv("ANONYMIZATION_ENABLED", "false")
     monkeypatch.setenv("CLASSIFICATION_ENABLED", "false")
