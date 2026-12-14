@@ -269,8 +269,12 @@ embedding API or vector store. The vector store sees `[PERSON_1]`
 instead of "Alice Smith"; authorized users see the original names in
 chat answers thanks to a reversible mapping table (Fernet-encrypted).
 
-**Default: OFF.** OSS users don't pay for the ~580 MB of spaCy NER
-models unless they enable the feature.
+**Status: built and evaluated, off by default.** OSS users don't pay for
+the ~580 MB of spaCy NER models unless they enable the feature. In CI
+(2026-12-14, commit `b809f8c`) 85 tests in 16 of the 17
+`tests/test_anonymization_*.py` files pass; `test_anonymization_engine.py`,
+which loads the real spaCy models, is skipped there because the runner
+does not download them, so run it locally after step 2 below.
 
 ### What's protected, what's not
 
@@ -483,7 +487,7 @@ uv run pytest tests/test_api_workflow.py -v
 uv run pytest tests/test_frontend_e2e.py -v -s
 ```
 
-Current count: 94 backend tests pass offline.
+Last count, 2026-12-14 (CI on commit `b809f8c`): offline suite 1152 passed, 78 skipped; memory MCP sidecar 305 passed.
 
 ### Credibility benchmark
 
