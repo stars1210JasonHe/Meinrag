@@ -21,6 +21,8 @@ Nothing here logs fact text, quotes, subjects or entity names: only ids and coun
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections import Counter
 from datetime import datetime, timezone
@@ -37,9 +39,9 @@ from app.db.models import (
 from app.memory import service as svc
 from app.memory.embeddings import MemoryEmbedder
 from app.memory.extraction import (
-    OPENAI_PROMPT_VERSION, QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor,
+    LINKS_PROMPT_VERSION, LINKS_SYSTEM_PROMPT, OPENAI_PROMPT_VERSION, QUOTE_CHECK_REASONS, ExtractionFailed, ExtractionOutput, FactExtractor,
     FactRef, OpenAIFactExtractor, SessionInput, ValidationReport, _ts, base_status, normalise_key,
-    plan_supersession,
+    parse_links_payload, plan_submitted_links, plan_supersession,
     quote_still_valid, turn_spans, validate_candidates,
 )
 from app.memory.index import MemoryIndexManager, normalise_vectors
@@ -106,6 +108,7 @@ async def extract_sessions(
     max_chars: int,
     lawyer_labels: list[str],
     assistant_labels: list[str],
+    link_source: str = "subject",
     _inside_lock: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
     """(Re)extract the given sessions (None = all of the client's). Returns a report of
@@ -153,7 +156,7 @@ async def extract_sessions(
         old_index = index.load(client_id, embedder.provider, embedder.model, sub=FACTS)
         try:
             new_index, totals = await _write(db, index, embedder, extractor, client_id,
-                                             results, vectors, old_index)
+                                             results, vectors, old_index, link_source)
             index.publish(client_id, new_index, sub=FACTS)
             await db.commit()
         except Exception as e:
@@ -181,7 +184,86 @@ async def extract_sessions(
     return report
 
 
-async def _write(db, index, embedder, extractor, client_id, results, vectors, old_index):
+async def _ordered_facts(db: AsyncSession, client_id: str) -> list[MemoryFactModel]:
+    return list((await db.execute(
+        select(MemoryFactModel).where(MemoryFactModel.client_id == client_id)
+        .order_by(MemoryFactModel.stated_at, MemoryFactModel.session_id, MemoryFactModel.quote_start,
+                  MemoryFactModel.fact_id)
+    )).scalars())
+
+
+def _ref(f: MemoryFactModel) -> FactRef:
+    return FactRef(f.fact_id, f.session_id, f.fact_type, f.speaker_role, f.subject_key, f.exclusive,
+                   f.stated_at, f.quote_start)
+
+
+def _set_superseded(facts, links) -> None:
+    superseded = {lk.to_fact_id for lk in links}
+    for f in facts:
+        if f.fact_id in superseded:
+            f.status = "superseded"
+        elif f.status == "superseded":
+            f.status = base_status(f.fact_type)      # its successor went away
+
+
+def _add_links(db, client_id, facts, links) -> None:
+    _set_superseded(facts, links)
+    for lk in links:
+        db.add(MemoryLinkModel(link_id=svc.new_id(), client_id=client_id, from_fact_id=lk.from_fact_id,
+                               to_fact_id=lk.to_fact_id, relation="supersedes", reason=lk.reason))
+
+
+class StaleFacts(Exception):
+    """The client's facts changed after the links-input the reply was made from."""
+
+
+def _facts_digest(facts) -> str:
+    return hashlib.sha256("\n".join(f.fact_id for f in facts).encode()).hexdigest()
+
+
+async def links_input(db: AsyncSession, client_id: str) -> dict:
+    """Everything an outside model needs to say which statement replaces which: all facts,
+    oldest first, numbered from 1. facts_digest ties its reply to exactly this list."""
+    facts = await _ordered_facts(db, client_id)
+    lines = [json.dumps({"no": i, "date": f"{_ts(f.stated_at):%Y-%m-%d}", "who": f.speaker_role,
+                         "text": f.text, "quote": f.quote}, ensure_ascii=False)
+             for i, f in enumerate(facts, 1)]
+    return {"client_id": client_id, "prompt_version": LINKS_PROMPT_VERSION,
+            "facts_digest": _facts_digest(facts), "facts": len(facts),
+            "messages": [{"role": "system", "content": LINKS_SYSTEM_PROMPT},
+                         {"role": "user", "content": "\n".join(lines)}] if facts else []}
+
+
+async def submit_links(db: AsyncSession, index: MemoryIndexManager, *, client_id: str, user_id: str,
+                       facts_digest: str, payload: str) -> dict:
+    """Replace ALL of the client's supersedes links by the ones in one outside reply."""
+    pairs = parse_links_payload(payload)
+    async with client_write_lock(db, index, client_id):
+        status = (await db.execute(
+            select(MemoryClientModel.status).where(MemoryClientModel.client_id == client_id,
+                                                   MemoryClientModel.owner_user_id == user_id)
+        )).scalar_one_or_none()
+        if status != "active" or index.is_tombstoned(client_id):
+            index.refused_writes += 1
+            await db.rollback()
+            if status in (None, "deleted"):
+                raise svc.ClientNotFound(client_id)
+            raise svc.ClientDeleting(client_id)
+        facts = await _ordered_facts(db, client_id)
+        if _facts_digest(facts) != facts_digest:
+            await db.rollback()
+            raise StaleFacts(client_id)
+        links, dropped = plan_submitted_links([_ref(f) for f in facts], pairs)
+        await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id))
+        _add_links(db, client_id, facts, links)
+        await db.commit()
+    logger.info("memory links client=%s submitted=%d links=%d dropped=%d", client_id, len(pairs),
+                len(links), sum(dropped.values()))
+    return {"facts": len(facts), "submitted": len(pairs), "links_total": len(links), "dropped": dict(dropped)}
+
+
+async def _write(db, index, embedder, extractor, client_id, results, vectors, old_index,
+                 link_source="subject"):
     sids = [s.session_id for s, _ in results]
     # Sessions must still exist (they are only removed with the whole client).
     present = set((await db.execute(
@@ -190,12 +272,16 @@ async def _write(db, index, embedder, extractor, client_id, results, vectors, ol
     if present != set(sids):
         raise svc.ClientNotFound(client_id)
 
-    # 1. Remove the previous extraction of these sessions. All links go too: they are
-    #    recomputed from every fact below. Children first.
+    # 1. Remove the previous extraction of these sessions. Links: all go ("subject": they
+    #    are recomputed below) or those that touch a removed fact ("submitted"). Children first.
     old_fact_ids = list((await db.execute(
         select(MemoryFactModel.fact_id).where(MemoryFactModel.client_id == client_id,
                                               MemoryFactModel.session_id.in_(sids)))).scalars())
-    await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id))
+    drop_links = delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id)
+    if link_source == "submitted":
+        drop_links = drop_links.where(MemoryLinkModel.from_fact_id.in_(old_fact_ids)
+                                      | MemoryLinkModel.to_fact_id.in_(old_fact_ids))
+    await db.execute(drop_links)
     if old_fact_ids:
         await db.execute(delete(MemoryFactEntityModel).where(
             MemoryFactEntityModel.fact_id.in_(old_fact_ids)))
@@ -259,22 +345,13 @@ async def _write(db, index, embedder, extractor, client_id, results, vectors, ol
     await db.flush()
 
     # 4. Supersession over ALL of the client's facts (order-independent).
-    facts = list((await db.execute(
-        select(MemoryFactModel).where(MemoryFactModel.client_id == client_id)
-        .order_by(MemoryFactModel.stated_at, MemoryFactModel.session_id, MemoryFactModel.quote_start)
-    )).scalars())
-    links = plan_supersession([FactRef(f.fact_id, f.session_id, f.fact_type, f.speaker_role,
-                                       f.subject_key, f.exclusive, f.stated_at, f.quote_start)
-                               for f in facts])
-    superseded = {lk.to_fact_id for lk in links}
-    for f in facts:
-        if f.fact_id in superseded:
-            f.status = "superseded"
-        elif f.status == "superseded":
-            f.status = base_status(f.fact_type)      # its successor went away
-    for lk in links:
-        db.add(MemoryLinkModel(link_id=svc.new_id(), client_id=client_id, from_fact_id=lk.from_fact_id,
-                               to_fact_id=lk.to_fact_id, relation="supersedes", reason=lk.reason))
+    facts = await _ordered_facts(db, client_id)
+    if link_source == "submitted":
+        links = await _links(db, client_id)
+        _set_superseded(facts, links)
+    else:
+        links = plan_supersession([_ref(f) for f in facts])
+        _add_links(db, client_id, facts, links)
     await db.flush()
 
     # 5. The fact index: every fact of the client, old vectors reused.

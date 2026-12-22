@@ -167,6 +167,30 @@ class ExtractSubmittedRequest(BaseModel):
         return v.strip()
 
 
+class LinksInput(BaseModel):
+    """GET .../links-input: all facts of the client, numbered, and the prompt that asks
+    which statement replaces which."""
+    client_id: str
+    prompt_version: str
+    facts_digest: str
+    facts: int
+    messages: list[ChatMessage]      # empty when the client has no facts
+
+
+class LinksSubmittedRequest(BaseModel):
+    """POST .../links-submitted. `payload` is the model's RAW reply to links-input."""
+    prompt_version: NoNulStr = Field(..., min_length=1, max_length=100)
+    facts_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    payload: NoNulStr = Field(..., min_length=1)
+
+
+class LinksReport(BaseModel):
+    facts: int
+    submitted: int
+    links_total: int
+    dropped: dict[str, int]          # malformed, unknown_number, duplicate, not_newer, client_vs_lawyer
+
+
 class SessionCreated(SessionSummary):
     extraction: ExtractionOutcome
 
