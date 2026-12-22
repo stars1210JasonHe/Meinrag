@@ -143,7 +143,7 @@ def test_p2_never_logs_client_text(tmp_path, monkeypatch, caplog, capfd, config)
     assert (status["sub_input"], status["sub_ok"], status["sub_not_json"], status["sub_stale"],
             status["sub_foreign_sid"], status["sub_oversize"], status["sub_bad_model"],
             status["sub_extract_409"], status["sub_db_error"]) == (
-        200, 200, 200, 409, 404, 413, 422, 409, 500), status
+        200, 200, 422, 409, 404, 413, 422, 409, 500), status
 
     where = [n for n, t in (("caplog", caplog.text), ("stdout", out), ("stderr", err)) if MARK in t]
     where += [f"record:{r.name}" for r in caplog.records

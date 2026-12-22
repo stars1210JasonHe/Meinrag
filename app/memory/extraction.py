@@ -13,7 +13,8 @@ The kept quote is the ORIGINAL slice session.text[start:end] (offsets are Python
 code-point indices into the stored text), so a reader can always re-check it.
 
 SPEAKER ATTRIBUTION is done here, from the session's source_type and turn labels,
-never taken from the model:
+never taken from the model. A lawyer_message or assistant_reply has one author: its
+"Label: ..." lines are headings and are ignored. Elsewhere:
   - the quote must lie inside ONE turn ("Label: ..." lines, app.memory.chunking), else
     'quote_spans_turns';
   - if the model names a speaker and the quote's turn has a label, they must match,
@@ -22,7 +23,7 @@ never taken from the model:
     any other label -> client in a client_conversation session, unknown elsewhere. No
     label: lawyer_message -> lawyer, assistant_reply -> assistant, else unknown;
   - ALLOWED_ROLES: a client_statement only from a client turn of a client_conversation
-    session; a lawyer_opinion only from a lawyer turn/message; otherwise
+    session; a lawyer_opinion only from a lawyer turn/message or a manual_note; otherwise
     'role_not_allowed'.
 
 SUPERSESSION (plan_supersession). Facts are grouped by (subject_key, fact_type,
@@ -62,7 +63,9 @@ MAX_SUBJECT = 200
 # fact_type -> (allowed source_types, allowed speaker roles). None = any.
 ALLOWED_ROLES: dict[str, tuple[frozenset[str] | None, frozenset[str] | None]] = {
     "client_statement": (frozenset({"client_conversation"}), frozenset({"client"})),
-    "lawyer_opinion": (frozenset({"client_conversation", "lawyer_message"}), frozenset({"lawyer"})),
+    # manual_note: the user's own notes. Nobody is labelled there, so the role stays "unknown".
+    "lawyer_opinion": (frozenset({"client_conversation", "lawyer_message", "manual_note"}),
+                       frozenset({"lawyer", "unknown"})),
     "deadline_todo": (None, None),
     "document": (None, None),
 }
@@ -243,7 +246,9 @@ def label_role(label: str, source_type: str, lawyer_labels: list[str],
 def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[str],
               assistant_labels: list[str]) -> tuple[str | None, str] | str:
     """(speaker_label, role) for the quote at [start, end), or a drop reason."""
-    if session.turns:
+    # A letter or an assistant reply has ONE author. "Date: ..." or "1. Deadline: ..." in it
+    # is a heading, not a speaker (2026-12-22: 7 of 14 facts of one letter were lost that way).
+    if session.turns and session.source_type not in _ROLE_BY_SOURCE_TYPE:
         first = next((t for t in session.turns if t.start <= start < t.end), None)
         last = next((t for t in session.turns if t.start < end <= t.end), None)
         if first is not last:
@@ -508,6 +513,15 @@ def _parse_date(v) -> date | None:
         return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return None
+
+
+def payload_readable(payload: str) -> bool:
+    """The reply is {"facts": [...]} (an empty list is an answer; prose or a cut-off reply is not)."""
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("facts"), list)
 
 
 def parse_openai_payload(payload: str) -> ExtractionOutput:

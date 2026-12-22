@@ -259,11 +259,44 @@ def test_quote_check_still_bites_on_submitted_payloads(sub):
     assert sub.counts(cid)["memory_facts"] == 1
 
 
-def test_non_json_payload_is_counted_malformed_not_guessed(sub):
+@pytest.mark.parametrize("bad", ["Sure! Here are the facts: 我不同意这个价格，太高了", "[]", P_A[:-5], "[" * 100_000],
+                         ids=["prose", "bare list", "cut off", "nested"])
+def test_unreadable_payload_is_refused_and_keeps_what_was_stored(sub, bad):
     cid = sub.client()
-    sid = sub.add(cid, S_A, A_TIME)["session_id"]
-    rep = sub.submit(cid, {sid: "Sure! Here are the facts: 我不同意这个价格，太高了"}).json()
-    assert rep["dropped"] == {"malformed": 1} and rep["kept"] == 0
+    sa, sb = sub.add(cid, S_A, A_TIME)["session_id"], sub.add(cid, S_B, B_TIME)["session_id"]
+    assert sub.submit(cid, {sa: P_A}).status_code == 200
+    before = sub.counts(cid)
+    r = sub.submit(cid, {sa: bad, sb: P_B})
+    assert r.status_code == 422 and "1 payload" in r.json()["detail"]
+    assert sub.counts(cid) == before and before["memory_facts"] == 3
+    assert sub.submit(cid, {sa: '{"facts": []}'}).status_code == 200       # control: "no facts" is an answer
+    assert sub.counts(cid)["memory_facts"] == 0
+
+
+LETTER = """致：顾阿姨、钱老师
+发件：林律师
+日期：2026年6月16日
+事由：关于规划公示异议期限的更正
+
+一、公示异议期限：以6月29日为准
+这个说法不准确，请以本函为准。公示期到6月29日（星期一）结束。
+"""
+
+
+@pytest.mark.parametrize("source_type,kind,kept,role", [
+    ("lawyer_message", "lawyer_opinion", 1, "lawyer"), ("lawyer_message", "client_statement", 0, None),
+    ("manual_note", "lawyer_opinion", 1, "unknown"), ("manual_note", "client_statement", 0, None),
+    ("assistant_reply", "lawyer_opinion", 0, None)])
+def test_headings_of_a_letter_are_not_speakers(source_type, kind, kept, role):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    assert len(turn_spans(LETTER)) >= 2                                     # they do look like turns
+    s = SessionInput("s", LETTER, source_type, datetime(2026, 6, 16), turn_spans(LETTER))
+    out = ExtractionOutput([CandidateFact(kind, "异议期到6月29日", "公示期到6月29日（星期一）结束", speaker="林律师"
+                                          if source_type == "lawyer_message" else None)])
+    rep = validate_candidates(s, out, min_quote_chars=8, lawyer_labels=["律师"], assistant_labels=["助理"])
+    assert len(rep.kept) == kept and [f.speaker_role for f in rep.kept] == [role] * kept
 
 
 # ─── 409: provider gate, disabled, stale prompt ──────────────────────────────
