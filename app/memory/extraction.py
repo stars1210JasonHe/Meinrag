@@ -435,9 +435,9 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
     """Model pairs [old number, new number] (1-based, in the order of `facts`) -> links,
     plus drop reasons. The model decides what replaces what; the rules that must hold
     whatever it says are applied here: both facts exist, the newer one was said later, a
-    client statement and a lawyer opinion never replace each other, and nothing the client
-    says replaces anything the lawyer said (a deadline the lawyer set would vanish from the
-    open items)."""
+    client statement and a lawyer opinion never replace each other, and only the lawyer
+    replaces what the lawyer said (else a deadline the lawyer set could vanish from the open
+    items because of a remark by the client or by nobody in particular)."""
     links: list[PlannedLink] = []
     dropped: Counter = Counter()
     seen: set[tuple[int, int]] = set()
@@ -453,7 +453,7 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
         elif not is_newer(facts[n - 1], facts[o - 1]):
             dropped["not_newer"] += 1
         elif ({facts[o - 1].fact_type, facts[n - 1].fact_type} == {"client_statement", "lawyer_opinion"}
-              or (facts[o - 1].speaker_role == "lawyer" and facts[n - 1].speaker_role == "client")):
+              or (facts[o - 1].speaker_role == "lawyer" and facts[n - 1].speaker_role != "lawyer")):
             dropped["client_vs_lawyer"] += 1
         else:
             seen.add((o, n))

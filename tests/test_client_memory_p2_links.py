@@ -88,6 +88,19 @@ def test_rules_hold_whatever_the_model_says(env):
     assert DEADLINE in {f["text"] for f in env.get(cid, "open-items")["items"]}      # a client cannot close the lawyer's deadline
 
 
+def test_an_unlabelled_speaker_cannot_close_the_lawyers_deadline(env):
+    cid, *_ = _filled(env)
+    text = "我听说复议期限好像不用管了，以后再讲吧，先放一放。"                       # no "Speaker:" line -> role unknown
+    sid = env.add(cid, text, "2026-04-01T09:00:00+00:00")["session_id"]
+    fact = {"type": "deadline_todo", "text": "期限不用管", "quote": "我听说复议期限好像不用管了"}
+    assert env.submit(cid, {sid: json.dumps({"facts": [fact]}, ensure_ascii=False)}).json()["kept"] == 1
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+    r = _send(env, cid, inp, [[n[DEADLINE], n["期限不用管"]]]).json()
+    assert r["links_total"] == 0 and r["dropped"] == {"client_vs_lawyer": 1}
+    assert DEADLINE in {f["text"] for f in env.get(cid, "open-items")["items"]}
+
+
 def test_refusals_leave_the_stored_links_alone(env):
     cid, sa, sb = _filled(env)
     inp = env.get(cid, "links-input")
