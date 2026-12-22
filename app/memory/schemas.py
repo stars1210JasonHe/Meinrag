@@ -179,6 +179,7 @@ class LinksInput(BaseModel):
 
 class LinksSubmittedRequest(BaseModel):
     """POST .../links-submitted. `payload` is the model's RAW reply to links-input."""
+    model: NoNulStr = Field(..., min_length=1, max_length=100)
     prompt_version: NoNulStr = Field(..., min_length=1, max_length=100)
     facts_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     payload: NoNulStr = Field(..., min_length=1)
@@ -227,6 +228,7 @@ class FactOut(BaseModel):
 class FactsResponse(BaseModel):
     client_id: str
     dropped_at_read: int             # facts whose quote failed the read-time re-check
+    links_current: bool              # false: supersedes/status may miss the latest facts
     facts: list[FactOut]
 
 
@@ -238,12 +240,14 @@ class TimelineItem(FactOut):
 class TimelineResponse(BaseModel):
     client_id: str
     dropped_at_read: int
+    links_current: bool
     items: list[TimelineItem]
 
 
 class OpenItemsResponse(BaseModel):
     client_id: str
     dropped_at_read: int
+    links_current: bool
     items: list[FactOut]
 
 
@@ -272,6 +276,7 @@ class GraphEdge(BaseModel):
 
 class GraphResponse(BaseModel):
     client_id: str
+    links_current: bool
     nodes: list[GraphNode]
     edges: list[GraphEdge]
     sessions_extracted: int

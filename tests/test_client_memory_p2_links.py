@@ -38,7 +38,7 @@ def _numbers(inp) -> dict[str, int]:
 
 
 def _send(env, cid, inp, pairs, t="A", **over):
-    body = {"prompt_version": inp["prompt_version"], "facts_digest": inp["facts_digest"],
+    body = {"model": "claude-test-model", "prompt_version": inp["prompt_version"], "facts_digest": inp["facts_digest"],
             "payload": pairs if isinstance(pairs, str) else json.dumps({"pairs": pairs})}
     return env.c.post(f"/memory/clients/{cid}/links-submitted", headers=env.h(t), json={**body, **over})
 
@@ -51,6 +51,7 @@ def _links(env, cid):
 
 
 OLD, NEW, OPINION = "客户不同意方案B的价格", "客户同意方案B的价格", "律师建议先申请行政复议"
+DEADLINE = "复议申请期限"
 
 
 def test_extraction_writes_no_links_and_the_reply_does(env):
@@ -79,11 +80,12 @@ def test_rules_hold_whatever_the_model_says(env):
     cid, *_ = _filled(env)
     inp = env.get(cid, "links-input")
     n = _numbers(inp)
-    r = _send(env, cid, inp, [[n[NEW], n[OLD]], [n[OPINION], n[NEW]], [n[OLD], 99], [0, 1], [n[OLD], n[OLD]],
+    r = _send(env, cid, inp, [[n[NEW], n[OLD]], [n[OPINION], n[NEW]], [n[DEADLINE], n[NEW]], [n[OLD], 99], [0, 1], [n[OLD], n[OLD]],
                               ["1", 2], [True, 2], [n[OLD], n[NEW]], [n[OLD], n[NEW]]])
-    assert r.json()["dropped"] == {"not_newer": 2, "client_vs_lawyer": 1, "unknown_number": 2,
+    assert r.json()["dropped"] == {"not_newer": 2, "client_vs_lawyer": 2, "unknown_number": 2,
                                    "malformed": 2, "duplicate": 1}
     assert _links(env, cid) == ({(OLD, NEW)}, {OLD})
+    assert DEADLINE in {f["text"] for f in env.get(cid, "open-items")["items"]}      # a client cannot close the lawyer's deadline
 
 
 def test_refusals_leave_the_stored_links_alone(env):
@@ -94,6 +96,7 @@ def test_refusals_leave_the_stored_links_alone(env):
     before = _links(env, cid)
     assert _send(env, cid, inp, "no json").status_code == 422
     assert _send(env, cid, inp, '{"links": []}').status_code == 422
+    assert _send(env, cid, inp, "[" * 100_000).status_code == 422
     assert _send(env, cid, inp, [], prompt_version="links-v0").status_code == 409
     assert _send(env, cid, inp, [], facts_digest="0" * 64).status_code == 409
     assert _send(env, cid, inp, [], t="B").status_code == 404
@@ -116,3 +119,29 @@ def test_reextraction_drops_only_the_links_it_touches(env):
     fs = [f for f in env.get(cid, "facts")["facts"] if f["text"] == OLD]
     assert sorted(f["status"] for f in fs) == ["active", "superseded"]
     assert _send(env, cid, inp, []).status_code == 409               # the facts changed since that input
+
+
+READS = ("facts", "timeline", "open-items", "graph")
+
+
+def test_reads_say_when_the_links_are_out_of_date(env):
+    cid, sa, sb = _filled(env)
+    flags = lambda: {env.get(cid, p)["links_current"] for p in READS}      # noqa: E731
+    assert flags() == {False}                                        # facts, but no links submitted yet
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+    assert _send(env, cid, inp, [[n[OLD], n[NEW]]]).status_code == 200 and flags() == {True}
+    assert env.submit(cid, {sb: P_B}).status_code == 200             # same reply again: OLD is active again ...
+    assert _links(env, cid) == (set(), set()) and flags() == {False}  # ... and the reads say so
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+    assert _send(env, cid, inp, [[n[OLD], n[NEW]]]).status_code == 200
+    assert _links(env, cid)[1] == {OLD} and flags() == {True}
+    rem = env.c.delete(f"/memory/clients/{cid}", headers=env.h()).json()["remaining"]
+    assert rem["memory_link_runs"] == 0
+
+
+@pytest.mark.parametrize("env", ["subject"], indirect=True)
+def test_subject_links_are_always_current(env):
+    cid, *_ = _filled(env)
+    assert {env.get(cid, p)["links_current"] for p in READS} == {True}

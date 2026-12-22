@@ -423,7 +423,7 @@ class LinksPayloadError(ValueError):
 def parse_links_payload(payload: str) -> list:
     try:
         data = json.loads(payload)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):      # RecursionError: "[[[[..." nested too deep
         raise LinksPayloadError("not JSON") from None
     pairs = data.get("pairs") if isinstance(data, dict) else None
     if not isinstance(pairs, list):
@@ -435,7 +435,9 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
     """Model pairs [old number, new number] (1-based, in the order of `facts`) -> links,
     plus drop reasons. The model decides what replaces what; the rules that must hold
     whatever it says are applied here: both facts exist, the newer one was said later, a
-    client statement and a lawyer opinion never replace each other."""
+    client statement and a lawyer opinion never replace each other, and nothing the client
+    says replaces anything the lawyer said (a deadline the lawyer set would vanish from the
+    open items)."""
     links: list[PlannedLink] = []
     dropped: Counter = Counter()
     seen: set[tuple[int, int]] = set()
@@ -450,7 +452,8 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
             dropped["duplicate"] += 1
         elif not is_newer(facts[n - 1], facts[o - 1]):
             dropped["not_newer"] += 1
-        elif {facts[o - 1].fact_type, facts[n - 1].fact_type} == {"client_statement", "lawyer_opinion"}:
+        elif ({facts[o - 1].fact_type, facts[n - 1].fact_type} == {"client_statement", "lawyer_opinion"}
+              or (facts[o - 1].speaker_role == "lawyer" and facts[n - 1].speaker_role == "client")):
             dropped["client_vs_lawyer"] += 1
         else:
             seen.add((o, n))

@@ -34,7 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     MemoryChunkModel, MemoryClientModel, MemoryEntityModel, MemoryExtractionRunModel,
-    MemoryFactEntityModel, MemoryFactModel, MemoryLinkModel, MemorySessionModel,
+    MemoryFactEntityModel, MemoryFactModel, MemoryLinkModel, MemoryLinkRunModel,
+    MemorySessionModel,
 )
 from app.memory import service as svc
 from app.memory.embeddings import MemoryEmbedder
@@ -234,8 +235,18 @@ async def links_input(db: AsyncSession, client_id: str) -> dict:
                          {"role": "user", "content": "\n".join(lines)}] if facts else []}
 
 
+async def links_current(db: AsyncSession, client_id: str, link_source: str) -> bool:
+    """False = facts were added or re-extracted after the last submitted links (or none were
+    submitted yet), so a statement shown as valid may already have been replaced."""
+    if link_source != "submitted":
+        return True                 # recomputed on every write
+    facts = await _ordered_facts(db, client_id)
+    run = await db.get(MemoryLinkRunModel, client_id)
+    return not facts or (run is not None and run.facts_digest == _facts_digest(facts))
+
+
 async def submit_links(db: AsyncSession, index: MemoryIndexManager, *, client_id: str, user_id: str,
-                       facts_digest: str, payload: str) -> dict:
+                       facts_digest: str, model: str, payload: str) -> dict:
     """Replace ALL of the client's supersedes links by the ones in one outside reply."""
     pairs = parse_links_payload(payload)
     async with client_write_lock(db, index, client_id):
@@ -256,6 +267,9 @@ async def submit_links(db: AsyncSession, index: MemoryIndexManager, *, client_id
         links, dropped = plan_submitted_links([_ref(f) for f in facts], pairs)
         await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id))
         _add_links(db, client_id, facts, links)
+        await db.execute(delete(MemoryLinkRunModel).where(MemoryLinkRunModel.client_id == client_id))
+        db.add(MemoryLinkRunModel(client_id=client_id, facts_digest=facts_digest, model=model,
+                                  prompt_version=LINKS_PROMPT_VERSION, links=len(links), dropped=dict(dropped)))
         await db.commit()
     logger.info("memory links client=%s submitted=%d links=%d dropped=%d", client_id, len(pairs),
                 len(links), sum(dropped.values()))

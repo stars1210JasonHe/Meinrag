@@ -459,7 +459,8 @@ async def links_submitted(
         raise HTTPException(status_code=409, detail="Stale prompt: fetch .../links-input again")
     try:
         rep = await fx.submit_links(db, index, client_id=scope.client_id, user_id=scope.user_id,
-                                    facts_digest=body.facts_digest, payload=body.payload)
+                                    facts_digest=body.facts_digest, model=body.model,
+                                    payload=body.payload)
     except fx.StaleFacts:
         raise HTTPException(status_code=409, detail="The facts changed: fetch .../links-input again") from None
     except LinksPayloadError as e:
@@ -474,39 +475,47 @@ async def list_facts(
     fact_type: FactType | None = None,
     status: FactStatus | None = None,
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return FactsResponse(**await fx.list_facts(db, scope.client_id, fact_type=fact_type, status=status))
+    return FactsResponse(**await fx.list_facts(db, scope.client_id, fact_type=fact_type, status=status),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/timeline", response_model=TimelineResponse)
 async def timeline(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return TimelineResponse(**await fx.timeline(db, scope.client_id))
+    return TimelineResponse(**await fx.timeline(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/open-items", response_model=OpenItemsResponse)
 async def open_items(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return OpenItemsResponse(**await fx.open_items(db, scope.client_id))
+    return OpenItemsResponse(**await fx.open_items(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/graph", response_model=GraphResponse)
 async def graph(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     """Display data only (design §8): nodes = facts + entities, edges = supersedes +
     mentions. Every node carries its verbatim quote; failures are dropped and counted."""
     await _active(db, scope)
-    return GraphResponse(**await fx.graph(db, scope.client_id))
+    return GraphResponse(**await fx.graph(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.post("/clients/{client_id}/recall-c", response_model=RecallCResponse)
