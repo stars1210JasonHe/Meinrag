@@ -298,6 +298,17 @@ def test_a_change_to_part_without_a_date_leaves_the_deadline_where_it_was(case):
     assert (EVIDENCE, "2026-05-10") in [(i["text"], i["act_by"]) for i in o["items"]] and o["changed_items"] == []
 
 
+def test_a_to_do_without_a_date_cannot_take_a_dated_deadline_off_the_list(case):
+    env, cid, send = case
+    new = "提前准备好合同原件"
+    later = _later(env, cid, "律师：请你提前准备好合同原件。\n客户：好的，我知道了。\n",
+                   _fact("deadline_todo", new, "请你提前准备好合同原件"))
+    assert later(EVIDENCE, new, kind="full", withdrawal="提前准备好合同原件") == {"supersedes": 1}
+    items = {i["text"]: i for i in env.get(cid, "open-items")["items"]}
+    assert set(items) == {HEARING, EVIDENCE, new} and items[EVIDENCE]["date_alert"] == "unknown"
+    assert items[EVIDENCE]["act_by"] == "2026-05-10"                # the old date counts until a new one is known
+
+
 def test_a_replaced_deadline_that_is_disputed_again_comes_back(case):
     env, cid, send = case
     new = "开庭改到7月1日"

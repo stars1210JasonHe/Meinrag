@@ -608,13 +608,14 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
         settled = [c for c in by if c["relation"] in ("supersedes", "amends")]
         d["date_alert"] = min((c["date_alert"] for c in by if c not in settled or c["date_alert"] == "unknown"),
                               key=_ALERT_RANK.get, default=None)
-        d["act_by"] = min([x for x in (None if f.status == "superseded" else f.due_date,
+        replaced = any(c["relation"] == "supersedes" and c["new_date"] for c in settled)
+        d["act_by"] = min([x for x in (None if replaced else f.due_date,
                                        *(c["new_date"] for c in by)) if x], default=None)
         # It leaves the list only when what replaced it is on the list, with its date, and
         # nobody has said anything else about it that is still unsettled.
         successor = len(settled) == len(by) and any(
             c["relation"] == "supersedes" and c["fact_id"] in listed
-            and (listed[c["fact_id"]] or not c["new_date"]) for c in settled)
+            and (listed[c["fact_id"]] or not (f.due_date or c["new_date"])) for c in settled)
         if successor:
             changed.append(d)
         else:
