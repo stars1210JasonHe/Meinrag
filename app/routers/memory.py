@@ -59,7 +59,8 @@ from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
     ClientCreate, ClientInfo, DeleteResponse, ExtractionInput, ExtractionOutcome,
     ExtractionReport, ExtractSubmittedRequest, FactStatus,
-    FactsResponse, FactType, FullTextResponse, GraphResponse, LinksInput, LinksReport,
+    FactsResponse, FactType, FullTextResponse, GraphResponse, LinkDecisionReport, LinkDecisionRequest,
+    LinksInput, LinksReport,
     LinksSubmittedRequest, OpenItemsResponse, RecallCRequest,
     RecallCResponse, RecallHit, RecallRequest, RecallResponse,
     SessionCreate, SessionCreated, SessionDetail, SessionSummary, TimelineResponse,
@@ -473,6 +474,29 @@ async def links_submitted(
     except Exception as e:
         raise _http(e) from None
     return LinksReport(**rep)
+
+
+@router.post("/clients/{client_id}/links/{link_id}/decision", response_model=LinkDecisionReport)
+async def decide_link(
+    link_id: str,
+    body: LinkDecisionRequest,
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    index: MemoryIndexManager = Depends(get_client_memory_index),
+):
+    """The lawyer confirms or rejects what a newer statement says about an older one."""
+    await _active(db, scope)
+    _require_submitted_links(settings)
+    try:
+        rep = await fx.decide_link(db, index, client_id=scope.client_id, user_id=scope.user_id,
+                                   link_id=link_id, decision=body.decision, by=body.decided_by,
+                                   words=body.words, whole=body.whole)
+    except fx.LinkNotFound:
+        raise HTTPException(status_code=404, detail="Link not found") from None
+    except Exception as e:
+        raise _http(e) from None
+    return LinkDecisionReport(**rep)
 
 
 @router.get("/clients/{client_id}/facts", response_model=FactsResponse)
