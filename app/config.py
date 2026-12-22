@@ -371,6 +371,15 @@ class Settings(BaseSettings):
     # characters per submitted payload (over -> 413).
     client_memory_submit_max_sessions: int = Field(50, ge=1)
     client_memory_submit_max_payload_chars: int = Field(200_000, ge=1)
+    # Where "a newer statement replaces an older one" links come from.
+    # "subject" = same subject key + type + speaker, marked exclusive (plan_supersession).
+    # "submitted" = an outside script reads GET .../links-input (all of a client's facts and
+    # the prompt), runs a model and POSTs its reply to .../links-submitted. Extraction then
+    # writes no links itself and keeps the links between facts it did not replace.
+    # Measured 2026-12-22 on 8 fictional clients: "subject" made 94 links, 52 wrong, and
+    # found 9 of 33 known changes; the full-list prompt found 32 of 33, and a blind reader
+    # accepted 72 of its 76 links.
+    client_memory_link_source: Literal["subject", "submitted"] = "subject"
     client_memory_extraction_timeout_s: float = Field(120.0, gt=0)
     # Sessions longer than this are not sent to the extractor (counted as
     # 'session_too_long'); no splitting in P2.

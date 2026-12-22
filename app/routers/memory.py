@@ -52,14 +52,15 @@ from app.memory.embeddings import (
     MemoryEmbedder, MemoryEmbeddingUnavailable, get_client_memory_embedder,
 )
 from app.memory.extraction import (
-    OPENAI_PROMPT_VERSION, SUBMITTED, ExtractionFailed, FactExtractor, SubmittedFactExtractor,
-    get_client_memory_extractor, payload_readable,
+    LINKS_PROMPT_VERSION, OPENAI_PROMPT_VERSION, SUBMITTED, ExtractionFailed, FactExtractor,
+    LinksPayloadError, SubmittedFactExtractor, get_client_memory_extractor, payload_readable,
 )
 from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
     ClientCreate, ClientInfo, DeleteResponse, ExtractionInput, ExtractionOutcome,
     ExtractionReport, ExtractSubmittedRequest, FactStatus,
-    FactsResponse, FactType, FullTextResponse, GraphResponse, OpenItemsResponse, RecallCRequest,
+    FactsResponse, FactType, FullTextResponse, GraphResponse, LinksInput, LinksReport,
+    LinksSubmittedRequest, OpenItemsResponse, RecallCRequest,
     RecallCResponse, RecallHit, RecallRequest, RecallResponse,
     SessionCreate, SessionCreated, SessionDetail, SessionSummary, TimelineResponse,
 )
@@ -166,7 +167,8 @@ def _extract_kwargs(settings: Settings) -> dict:
     return dict(min_quote_chars=settings.client_memory_quote_min_chars,
                 max_chars=settings.client_memory_extraction_max_chars,
                 lawyer_labels=settings.client_memory_lawyer_speaker_labels,
-                assistant_labels=settings.client_memory_assistant_speaker_labels)
+                assistant_labels=settings.client_memory_assistant_speaker_labels,
+                link_source=settings.client_memory_link_source)
 
 
 @router.post("/clients/{client_id}/sessions", response_model=SessionCreated, status_code=201)
@@ -425,44 +427,100 @@ async def extract_submitted(
     return ExtractionReport(**rep)
 
 
+def _require_submitted_links(settings: Settings) -> None:
+    if settings.client_memory_link_source != "submitted":
+        raise HTTPException(status_code=409, detail=(
+            "Submitted links are off (CLIENT_MEMORY_LINK_SOURCE is not 'submitted')"))
+
+
+@router.get("/clients/{client_id}/links-input", response_model=LinksInput)
+async def links_input(
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+):
+    """All of the client's facts, numbered, with the prompt that asks which one replaces which."""
+    await _active(db, scope)
+    _require_submitted_links(settings)
+    return LinksInput(**await fx.links_input(db, scope.client_id))
+
+
+@router.post("/clients/{client_id}/links-submitted", response_model=LinksReport)
+async def links_submitted(
+    body: LinksSubmittedRequest,
+    scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+    index: MemoryIndexManager = Depends(get_client_memory_index),
+):
+    """Replace all "newer replaces older" links by an outside model's reply to links-input.
+    A reply made from another state of the facts is refused (409), an unreadable one too
+    (422); in both cases the stored links stay as they are."""
+    await _active(db, scope)
+    _require_submitted_links(settings)
+    if len(body.payload) > settings.client_memory_submit_max_payload_chars:
+        raise HTTPException(status_code=413, detail="payload too long (CLIENT_MEMORY_SUBMIT_MAX_PAYLOAD_CHARS)")
+    if body.prompt_version != LINKS_PROMPT_VERSION:
+        raise HTTPException(status_code=409, detail="Stale prompt: fetch .../links-input again")
+    try:
+        rep = await fx.submit_links(db, index, client_id=scope.client_id, user_id=scope.user_id,
+                                    facts_digest=body.facts_digest, model=body.model,
+                                    payload=body.payload)
+    except fx.StaleFacts:
+        raise HTTPException(status_code=409, detail="The facts changed: fetch .../links-input again") from None
+    except LinksPayloadError as e:
+        raise HTTPException(status_code=422, detail=f"Unreadable reply: {e}") from None
+    except Exception as e:
+        raise _http(e) from None
+    return LinksReport(**rep)
+
+
 @router.get("/clients/{client_id}/facts", response_model=FactsResponse)
 async def list_facts(
     fact_type: FactType | None = None,
     status: FactStatus | None = None,
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return FactsResponse(**await fx.list_facts(db, scope.client_id, fact_type=fact_type, status=status))
+    return FactsResponse(**await fx.list_facts(db, scope.client_id, fact_type=fact_type, status=status),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/timeline", response_model=TimelineResponse)
 async def timeline(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return TimelineResponse(**await fx.timeline(db, scope.client_id))
+    return TimelineResponse(**await fx.timeline(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/open-items", response_model=OpenItemsResponse)
 async def open_items(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     await _active(db, scope)
-    return OpenItemsResponse(**await fx.open_items(db, scope.client_id))
+    return OpenItemsResponse(**await fx.open_items(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.get("/clients/{client_id}/graph", response_model=GraphResponse)
 async def graph(
     scope: ClientScope = Depends(resolve_client_scope),
+    settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
 ):
     """Display data only (design §8): nodes = facts + entities, edges = supersedes +
     mentions. Every node carries its verbatim quote; failures are dropped and counted."""
     await _active(db, scope)
-    return GraphResponse(**await fx.graph(db, scope.client_id))
+    return GraphResponse(**await fx.graph(db, scope.client_id),
+        links_current=await fx.links_current(db, scope.client_id, settings.client_memory_link_source))
 
 
 @router.post("/clients/{client_id}/recall-c", response_model=RecallCResponse)
