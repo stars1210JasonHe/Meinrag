@@ -443,7 +443,7 @@ class MemoryFactModel(Base):
         CheckConstraint(
             "fact_type IN ('client_statement', 'lawyer_opinion', 'deadline_todo', 'document')",
             name="ck_memory_fact_type"),
-        CheckConstraint("status IN ('active', 'open', 'done', 'superseded', 'rejected')",
+        CheckConstraint("status IN ('active', 'open', 'done', 'superseded')",
                         name="ck_memory_fact_status"),
         CheckConstraint("speaker_role IN ('client', 'lawyer', 'assistant', 'unknown')",
                         name="ck_memory_fact_speaker_role"),
@@ -498,7 +498,8 @@ class MemoryLinkModel(Base):
       amends      part of it changed; still_holds says what is left
       disputed    someone other than the lawyer changed what the lawyer said: waits for the lawyer
       unsure      may be related, nobody has confirmed how
-      rejected    the lawyer said the newer statement is not adopted
+      rejected    the lawyer does not adopt this change (this pair only: the newer statement may
+                  hold other things, so its status never changes)
       unrelated   the lawyer said the two have nothing to do with each other (no note)
     changed / still_holds / old_date / new_date are model output (display and ordering only)."""
     __tablename__ = "memory_links"

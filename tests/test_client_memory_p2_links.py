@@ -208,6 +208,22 @@ def case(env):
     return env, cid, send
 
 
+def _later(env, cid, text, fact):
+    """A third talk with one fact. Returns send(old, new, also=(old, new, kw), **kw) -> by_relation."""
+    sid = env.add(cid, text, "2026-04-01T09:00:00+00:00")["session_id"]
+    r = env.submit(cid, {sid: json.dumps({"facts": [fact]}, ensure_ascii=False)})
+    assert r.status_code == 200 and r.json()["kept"] == 1, r.text
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+
+    def send(old, new, also=None, **kw):
+        pairs = [(old, new, kw), *([also] if also else [])]
+        r = _send(env, cid, inp, [{"old": n[o], "new": n[w], **k} for o, w, k in pairs])
+        assert r.status_code == 200, r.text
+        return r.json()["by_relation"]
+    return send
+
+
 def _by_text(env, cid):
     return {f["text"]: f for f in env.get(cid, "facts")["facts"]}
 
@@ -243,20 +259,47 @@ def test_an_earlier_date_from_the_client_comes_first(case):
     assert [(c["old_text"], c["new"]["text"], c["new"]["date_alert"]) for c in o["to_confirm"]] == [(HEARING, MOVED, "earlier")]
 
 
-def test_a_moved_deadline_is_listed_once_with_its_older_date_beside_it(case):
+def test_a_deadline_leaves_the_list_only_when_all_of_it_moved(case):
+    """The whole deadline moved: listed once, its older date beside it. Only part moved: the
+    older one stays with its own date, since the code cannot tell which part the date was for."""
     env, cid, send = case
-    sid = env.add(cid, "律师：证据目录改成2026-05-20之前交。\n客户：好的，我知道了。\n", "2026-04-01T09:00:00+00:00")["session_id"]
-    f = _fact("deadline_todo", "证据目录改到5月20日", "证据目录改成2026-05-20之前交", "2026-05-20")
-    assert env.submit(cid, {sid: json.dumps({"facts": [f]}, ensure_ascii=False)}).status_code == 200
-    inp = env.get(cid, "links-input")
-    n = _numbers(inp)
-    pair = {"old": n[EVIDENCE], "new": n["证据目录改到5月20日"], "kind": "part", "still": "交证据目录", "changed": "日期"}
-    assert _send(env, cid, inp, [pair]).json()["by_relation"] == {"amends": 1}
+    new = "证据目录改到5月20日"
+    f = _fact("deadline_todo", new, "证据目录改成2026-05-20之前交", "2026-05-20")
+    later = _later(env, cid, "律师：证据目录改成2026-05-20之前交。\n客户：好的，我知道了。\n", f)
+    assert later(EVIDENCE, new, kind="full", withdrawal="改成2026-05-20之前") == {"supersedes": 1}
     o = env.get(cid, "open-items")
-    assert [(i["text"], i["act_by"]) for i in o["items"]] == [("证据目录改到5月20日", "2026-05-20"), (HEARING, "2026-06-20")]
+    assert [(i["text"], i["act_by"]) for i in o["items"]] == [(new, "2026-05-20"), (HEARING, "2026-06-20")]
     assert o["items"][0]["changes"][0]["text"] == EVIDENCE and [i["text"] for i in o["changed_items"]] == [EVIDENCE]
-    old = _by_text(env, cid)[EVIDENCE]
-    assert old["status"] == "open" and old["changed_by"][0]["still_holds"] == "交证据目录"
+    assert later(EVIDENCE, new, kind="part", still="目录里的合同原件还是5月10日") == {"amends": 1}
+    o = env.get(cid, "open-items")
+    assert [(i["text"], i["act_by"]) for i in o["items"]][:2] == [(EVIDENCE, "2026-05-10"), (new, "2026-05-20")]
+    assert o["items"][0]["changed_by"][0]["still_holds"] == "目录里的合同原件还是5月10日" and o["changed_items"] == []
+
+
+def test_the_new_date_is_never_only_among_the_changed_ones(case):
+    """The newer to-do has no date of its own (only the link has), or someone gives yet another
+    date for the replaced one: the older item stays, with the date that counts."""
+    env, cid, send = case
+    new = "证据目录提前交"
+    later = _later(env, cid, "律师：证据目录提前到四月二十八号之前交。\n客户：好的，我知道了。\n",
+                   _fact("deadline_todo", new, "证据目录提前到四月二十八号之前交"))
+    assert later(EVIDENCE, new, kind="full", withdrawal="提前到四月二十八号", new_date="2026-04-28") == {"supersedes": 1}
+    o = env.get(cid, "open-items")
+    assert [(i["text"], i["act_by"]) for i in o["items"]][0] == (EVIDENCE, "2026-04-28") and o["changed_items"] == []
+
+
+def test_a_replaced_deadline_that_is_disputed_again_comes_back(case):
+    env, cid, send = case
+    new = "开庭改到7月1日"
+    later = _later(env, cid, "律师：开庭改到2026-07-01了。\n客户：好的，我知道了。\n",
+                   _fact("deadline_todo", new, "开庭改到2026-07-01了", "2026-07-01"))
+    whole = {"kind": "full", "withdrawal": "开庭改到2026-07-01"}
+    assert later(HEARING, new, **whole) == {"supersedes": 1}
+    assert [i["text"] for i in env.get(cid, "open-items")["items"]] == [EVIDENCE, new]             # control
+    assert later(HEARING, new, also=(HEARING, MOVED, EARLIER[2]), **whole) == {"supersedes": 1, "disputed": 1}
+    o = env.get(cid, "open-items")
+    assert (o["items"][0]["text"], o["items"][0]["act_by"], o["items"][0]["date_alert"]) == (HEARING, "2026-05-28", "earlier")
+    assert [c["new"]["text"] for c in o["to_confirm"]] == [MOVED]
 
 
 @pytest.mark.parametrize("new_date,alert,order", [("2026-07-15", None, [EVIDENCE, HEARING]), (None, "unknown", [HEARING, EVIDENCE]),
@@ -294,21 +337,58 @@ def test_the_lawyer_rejects(case):
     send(EARLIER)
     link = env.get(cid, "open-items")["to_confirm"][0]["new"]["link_id"]
     r = _decide(env, cid, link, "reject", words="没有改")
-    assert (r.json()["old_status"], r.json()["new_status"]) == ("open", "rejected")
+    assert (r.json()["relation"], r.json()["old_status"], r.json()["new_status"]) == ("rejected", "open", "active")
     o = env.get(cid, "open-items")
     assert o["to_confirm"] == [] and [(i["text"], i["date_alert"], i["act_by"]) for i in o["items"]] == [
         (EVIDENCE, None, "2026-05-10"), (HEARING, None, "2026-06-20")]
-    new = _by_text(env, cid)[MOVED]
-    assert new["status"] == "rejected" and new["changes"][0]["relation"] == "rejected"
+    note = _by_text(env, cid)[MOVED]["changes"][0]                  # the newer one says it was not adopted, and by whom
+    assert (note["text"], note["relation"], note["decided_by"], note["decided_words"]) == (HEARING, "rejected", "林律师", "没有改")
 
 
-def test_a_rejected_statement_retires_nothing(case):
+def test_a_decision_is_about_one_pair_only(case):
+    """One client statement about two deadlines: rejecting the second leaves the first confirmed."""
     env, cid, send = case
-    send((RENT, RENT2, {"kind": "full"}), (HEARING, RENT2, {"kind": "full"}))
-    assert _by_text(env, cid)[RENT]["status"] == "superseded"
+    send(EARLIER, (EVIDENCE, MOVED, {"kind": "full", "new_date": "2026-05-28"}))
+    link = {c["old_text"]: c["new"]["link_id"] for c in env.get(cid, "open-items")["to_confirm"]}
+    assert set(link) == {HEARING, EVIDENCE}
+    assert _decide(env, cid, link[HEARING], "confirm").status_code == 200
+    before = next(i for i in env.get(cid, "open-items")["items"] if i["text"] == HEARING)
+    assert _decide(env, cid, link[EVIDENCE], "reject").status_code == 200
+    items = {i["text"]: i for i in env.get(cid, "open-items")["items"]}
+    assert (items[HEARING]["status"], items[HEARING]["act_by"]) == (before["status"], before["act_by"]) == ("superseded", "2026-05-28")
+    assert (items[EVIDENCE]["status"], items[EVIDENCE]["act_by"]) == ("open", "2026-05-10")
+
+
+def test_a_rejected_to_do_keeps_its_own_date_on_the_list(case):
+    env, cid, send = case
+    new = "证据目录不用交，上诉5月6日到期"
+    later = _later(env, cid, "客户：听说证据目录不用交了，上诉2026-05-06到期。\n律师：我去问一下再说。\n",
+                   _fact("deadline_todo", new, "证据目录不用交了，上诉2026-05-06到期", "2026-05-06"))
+    assert later(EVIDENCE, new, kind="full") == {"disputed": 1}
     link = env.get(cid, "open-items")["to_confirm"][0]["new"]["link_id"]
     assert _decide(env, cid, link, "reject").status_code == 200
-    assert _by_text(env, cid)[RENT]["status"] == "active"
+    assert [(i["text"], i["act_by"]) for i in env.get(cid, "open-items")["items"]][:2] == [(new, "2026-05-06"), (EVIDENCE, "2026-05-10")]
+
+
+def test_confirming_a_change_to_part_does_not_make_the_date_later(case):
+    env, cid, send = case
+    send((EVIDENCE, MOVED, {"kind": "part", "still": "合同原件还是5月10日", "new_date": "2026-05-28"}))
+    link = env.get(cid, "open-items")["to_confirm"][0]["new"]["link_id"]
+    assert _decide(env, cid, link, "confirm").json()["relation"] == "amends"
+    item = env.get(cid, "open-items")["items"][0]
+    assert (item["text"], item["act_by"], item["changed_by"][0]["new_date"]) == (EVIDENCE, "2026-05-10", "2026-05-28")
+
+
+def test_an_unrelated_statement_cannot_retire_a_deadline(case):
+    """The lawyer asks for the original contract; the model says that replaces the evidence deadline."""
+    env, cid, send = case
+    new = "8月1日前寄合同原件"
+    later = _later(env, cid, "律师：合同原件请在2026-08-01之前寄给我。\n客户：好的，我知道了。\n",
+                   _fact("deadline_todo", new, "合同原件请在2026-08-01之前寄给我", "2026-08-01"))
+    for words in (None, "合同", "合同原件请在", "改到2026-08-01"):       # none, a noun, no word of change, not in the quote
+        assert later(EVIDENCE, new, kind="full", withdrawal=words) == {"unsure": 1}
+        items = [(i["text"], i["act_by"]) for i in env.get(cid, "open-items")["items"]]
+        assert (EVIDENCE, "2026-05-10") in items and (new, "2026-08-01") in items
 
 
 def test_unrelated_removes_the_note_for_good(case):
@@ -337,7 +417,7 @@ def test_what_part_still_holds_stays_and_doubt_is_called_doubt(case):
 
 def test_a_lawyers_opinion_falls_only_when_the_lawyer_withdraws_it(case):
     env, cid, send = case
-    for words in (None, "", "我收回", 5):                             # "我收回" is not in this quote
+    for words in (None, "", "合同", "对方收到了通知", "我收回上次的意见", 5):   # a noun, no word of change, not in this quote
         for kind in ("full", "part"):
             assert send((IF_NOT, IF_YES, {"kind": kind, "withdrawal": words}))["by_relation"] == {"unsure": 1}
     assert _by_text(env, cid)[IF_NOT]["status"] == "active"

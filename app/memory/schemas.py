@@ -113,7 +113,7 @@ class FullTextResponse(BaseModel):
 from datetime import date as _date  # noqa: E402
 
 FactType = Literal["client_statement", "lawyer_opinion", "deadline_todo", "document"]
-FactStatus = Literal["active", "open", "done", "superseded", "rejected"]
+FactStatus = Literal["active", "open", "done", "superseded"]
 
 
 class ExtractionReport(BaseModel):
@@ -290,7 +290,7 @@ class OpenItemsResponse(BaseModel):
     dropped_at_read: int
     links_current: bool
     items: list[OpenItem]            # possibly earlier dates first, then by act_by
-    changed_items: list[OpenItem]    # successor is in items, or not adopted
+    changed_items: list[OpenItem]    # their successor is in items
     to_confirm: list[ToConfirm]
 
 

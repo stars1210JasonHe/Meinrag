@@ -199,16 +199,11 @@ def _ref(f: MemoryFactModel) -> FactRef:
 
 
 def _set_superseded(facts, links) -> None:
-    rejected = {lk.from_fact_id for lk in links if lk.relation == "rejected"}
-    # a statement the lawyer did not adopt cannot retire another one
-    superseded = {lk.to_fact_id for lk in links
-                  if lk.relation == "supersedes" and lk.from_fact_id not in rejected}
+    superseded = {lk.to_fact_id for lk in links if lk.relation == "supersedes"}
     for f in facts:
-        if f.fact_id in rejected:
-            f.status = "rejected"
-        elif f.fact_id in superseded:
+        if f.fact_id in superseded:
             f.status = "superseded"
-        elif f.status in ("superseded", "rejected"):
+        elif f.status == "superseded":
             f.status = base_status(f.fact_type)      # the link that said so went away
 
 
@@ -241,8 +236,8 @@ class LinkNotFound(Exception):
 async def decide_link(db: AsyncSession, index: MemoryIndexManager, *, client_id: str, user_id: str,
                       link_id: str, decision: str, by: str, words: str, whole: bool | None) -> dict:
     """The lawyer settles one link. confirm: the newer statement stands (the older one is
-    superseded, or only amended when part of it still holds); reject: the newer one is not
-    adopted; unrelated: no note at all; reopen: back to the state before the decision.
+    superseded, or only amended when part of it still holds); reject: this
+    change is not adopted (this pair only, other links of either statement stay); unrelated: no note at all; reopen: back to the state before the decision.
     Decided links survive later submissions; re-extracting either session removes them."""
     async with client_write_lock(db, index, client_id):
         await _require_active_in_lock(db, index, client_id, user_id)
@@ -597,12 +592,13 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
     """items: what is due. act_by is the date that counts now; while a change is not settled it
     is the EARLIEST date anyone gives, and an item whose date may be earlier than the one on
     record, or unclear (date_alert), comes first: following the record could be too late.
-    changed_items: deadlines whose successor is itself in items, and statements that were not
-    adopted. to_confirm: what only the lawyer can settle."""
+    changed_items: deadlines replaced as a whole by one that is itself in items. A deadline of
+    which only part changed stays, with its date: twice on the list is better than missing.
+    to_confirm: what only the lawyer can settle."""
     facts, sessions, dropped = await _verified_facts(db, client_id, fact_type="deadline_todo")
     links, ents = await _links(db, client_id), await _entity_names(db, client_id)
     notes = await _notes(db, client_id, sessions, links)
-    listed = {f.fact_id for f in facts if f.status == "open"}
+    listed = {f.fact_id: f.due_date for f in facts if f.status == "open"}
     items, changed = [], []
     for f in facts:
         if f.status == "done":
@@ -610,16 +606,16 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
         d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
         by = [c for c in d["changed_by"] if c["relation"] != "rejected"]
         settled = [c for c in by if c["relation"] in ("supersedes", "amends")]
-        moved = [c["new_date"] for c in settled if c["new_date"] and c["new_date"] != c["old_date"]]
         d["date_alert"] = min((c["date_alert"] for c in by if c not in settled or c["date_alert"] == "unknown"),
                               key=_ALERT_RANK.get, default=None)
-        d["act_by"] = min([x for x in (None if moved or f.status == "superseded" else f.due_date,
+        d["act_by"] = min([x for x in (None if f.status == "superseded" else f.due_date,
                                        *(c["new_date"] for c in by)) if x], default=None)
-        # It leaves the list only when what replaced it is on the list. A new date that sits in
-        # an ordinary statement would otherwise be on no list at all.
-        successor = any(c["fact_id"] in listed and (c["relation"] == "supersedes" or c["new_date"] != c["old_date"])
-                        for c in settled)
-        if f.status == "rejected" or successor:
+        # It leaves the list only when what replaced it is on the list, with its date, and
+        # nobody has said anything else about it that is still unsettled.
+        successor = len(settled) == len(by) and any(
+            c["relation"] == "supersedes" and c["fact_id"] in listed
+            and (listed[c["fact_id"]] or not c["new_date"]) for c in settled)
+        if successor:
             changed.append(d)
         else:
             items.append((_ALERT_RANK[d["date_alert"]], d["act_by"] is None,
@@ -631,7 +627,7 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
     for fid, n in notes.items():
         f = old_side[fid]
         for c in n["changed_by"]:
-            if c["relation"] == "disputed" and f.status not in ("superseded", "rejected"):
+            if c["relation"] == "disputed":
                 confirm.append((_ALERT_RANK[c["date_alert"]], _ts(f.stated_at), f.quote_start, {
                     "old_fact_id": fid, "old_text": f.text, "old_speaker_role": f.speaker_role,
                     "old_stated_at": f.stated_at, "new": c}))
