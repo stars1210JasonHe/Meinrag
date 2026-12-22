@@ -259,11 +259,119 @@ def test_quote_check_still_bites_on_submitted_payloads(sub):
     assert sub.counts(cid)["memory_facts"] == 1
 
 
-def test_non_json_payload_is_counted_malformed_not_guessed(sub):
+@pytest.mark.parametrize("bad", ["Sure! Here are the facts: 我不同意这个价格，太高了", "[]", P_A[:-5], "[" * 100_000],
+                         ids=["prose", "bare list", "cut off", "nested"])
+def test_unreadable_payload_is_refused_and_keeps_what_was_stored(sub, bad):
     cid = sub.client()
-    sid = sub.add(cid, S_A, A_TIME)["session_id"]
-    rep = sub.submit(cid, {sid: "Sure! Here are the facts: 我不同意这个价格，太高了"}).json()
-    assert rep["dropped"] == {"malformed": 1} and rep["kept"] == 0
+    sa, sb = sub.add(cid, S_A, A_TIME)["session_id"], sub.add(cid, S_B, B_TIME)["session_id"]
+    assert sub.submit(cid, {sa: P_A}).status_code == 200
+    before = sub.counts(cid)
+    r = sub.submit(cid, {sa: bad, sb: P_B})
+    assert r.status_code == 422 and "1 payload" in r.json()["detail"]
+    assert sub.counts(cid) == before and before["memory_facts"] == 3
+    assert sub.submit(cid, {sa: '{"facts": []}'}).status_code == 200       # control: "no facts" is an answer
+    assert sub.counts(cid)["memory_facts"] == 0
+
+
+LETTER = """致：顾阿姨、钱老师
+发件：林律师
+日期：2026年6月16日
+事由：关于规划公示异议期限的更正
+
+一、公示异议期限：以6月29日为准
+这个说法不准确，请以本函为准。公示期到6月29日（星期一）结束。
+"""
+
+
+@pytest.mark.parametrize("source_type,kind,kept,role", [
+    ("lawyer_message", "lawyer_opinion", 1, "lawyer"), ("lawyer_message", "client_statement", 0, None),
+    ("manual_note", "lawyer_opinion", 1, "unknown"), ("manual_note", "client_statement", 0, None),
+    ("assistant_reply", "lawyer_opinion", 0, None)])
+def test_headings_of_a_letter_are_not_speakers(source_type, kind, kept, role):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    assert len(turn_spans(LETTER)) >= 2                                     # they do look like turns
+    s = SessionInput("s", LETTER, source_type, datetime(2026, 6, 16), turn_spans(LETTER))
+    out = ExtractionOutput([CandidateFact(kind, "异议期到6月29日", "公示期到6月29日（星期一）结束", speaker="林律师"
+                                          if source_type == "lawyer_message" else None)])
+    rep = validate_candidates(s, out, min_quote_chars=8, lawyer_labels=["律师"], assistant_labels=["助理"])
+    assert len(rep.kept) == kept and [f.speaker_role for f in rep.kept] == [role] * kept
+
+
+QUOTING = """宋先生：
+日期：2026年6月16日
+对方来函转述如下：
+卢先生：要么四百八十万，要么退还定金，协议作废。
+我的意见：不要口头答应任何加价。
+"""
+
+
+def _one(text, source_type, kind, quote, speaker):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    rep = validate_candidates(SessionInput("s", text, source_type, datetime(2026, 6, 16), turn_spans(text)),
+                              ExtractionOutput([CandidateFact(kind, "x", quote, speaker=speaker)]), min_quote_chars=8,
+                              lawyer_labels=["律师"], assistant_labels=["助理"])
+    return [f.speaker_role for f in rep.kept]
+
+
+def test_someone_elses_words_in_a_letter_are_not_the_lawyers():
+    demand, own = "要么四百八十万，要么退还定金", "不要口头答应任何加价"
+    for source in ("lawyer_message", "manual_note"):
+        assert _one(QUOTING, source, "lawyer_opinion", demand, "卢先生") == []
+        assert _one(QUOTING, source, "deadline_todo", demand, "卢先生") == ["unknown"]
+    assert _one(QUOTING, "assistant_reply", "deadline_todo", demand, "卢先生") == ["unknown"]
+    assert _one(QUOTING, "lawyer_message", "lawyer_opinion", own, None) == ["lawyer"]            # controls
+    assert _one(QUOTING, "lawyer_message", "lawyer_opinion", own, "林律师") == ["lawyer"]
+
+
+def test_a_note_in_brackets_does_not_hide_the_speaker():
+    text = ("林律师：修复报价是多少？\n黄女士（插话）：装修公司估的是一万八千五，单子在我手机里。\n"
+            "林律师：好，请尽快发给我一份。\nLi (phone): I will send it tomorrow morning.\n")
+    q = "装修公司估的是一万八千五"
+    for speaker in ("黄女士（插话）", "黄女士", None):
+        assert _one(text, "client_conversation", "client_statement", q, speaker) == ["client"]
+    assert _one(text, "client_conversation", "client_statement", q, "林律师") == []               # control: wrong name
+    assert _one(text, "client_conversation", "lawyer_opinion", q, None) == []                    # was the lawyer's turn
+    assert _one(text, "client_conversation", "client_statement", "I will send it tomorrow", "Li (phone)") == ["client"]
+
+
+def test_a_role_in_the_brackets_counts():
+    text = "黄女士：我想问问押金的事情。\n林志远（律师）：我建议先不要签这份协议。\n黄女士（打断律师）：可是我已经签过字了呀。\n"
+    own, cut_in = "我建议先不要签这份协议", "可是我已经签过字了呀"
+    assert _one(text, "client_conversation", "client_statement", own, "林志远（律师）") == []
+    assert _one(text, "client_conversation", "lawyer_opinion", own, "林志远（律师）") == ["lawyer"]
+    assert _one(text, "client_conversation", "client_statement", cut_in, "黄女士（打断律师）") == []
+    assert _one(text, "client_conversation", "deadline_todo", cut_in, None) == ["unknown"]
+
+
+@pytest.mark.parametrize("who,role", [("对方律师", "unknown"), ("贾律师", "lawyer"), ("卢先生", "unknown")])
+def test_quoted_words_in_a_letter_keep_the_name(who, role):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    text = f"日期：2026年6月16日\n{who}：请在六月二十号之前退还全部定金。\n"
+
+    def kept(kind, speaker):
+        rep = validate_candidates(
+            SessionInput("s", text, "lawyer_message", datetime(2026, 6, 16), turn_spans(text)),
+            ExtractionOutput([CandidateFact(kind, "x", "请在六月二十号之前退还全部定金", speaker=speaker)]),
+            min_quote_chars=8, lawyer_labels=["律师"], assistant_labels=["助理"])
+        return [(f.speaker_role, f.speaker) for f in rep.kept]
+    assert kept("deadline_todo", who) == [(role, who)]
+    assert kept("lawyer_opinion", who) == ([(role, who)] if role == "lawyer" else [])
+    assert kept("deadline_todo", "不在信里的人") == [("unknown", None)]                    # an invented name is not stored
+    long = f"日期：2026年6月16日 {who}：请在六月二十号之前退还全部定金。"                          # in the text, but no name
+    assert [s for _, s in kept("deadline_todo", long)] == [None]
+
+
+def test_unknown_speaker_gives_an_opinion_only_in_a_note():
+    text, quote = "我觉得五十万就可以了，官司肯定赢，材料不用准备。", "官司肯定赢，材料不用准备"
+    assert _one(text, "client_conversation", "lawyer_opinion", quote, None) == []
+    assert _one("开场白：无\n" + text, "client_conversation", "lawyer_opinion", quote, None) == []
+    assert _one(text, "manual_note", "lawyer_opinion", quote, None) == ["unknown"]
 
 
 # ─── 409: provider gate, disabled, stale prompt ──────────────────────────────

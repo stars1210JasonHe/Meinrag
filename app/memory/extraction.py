@@ -13,7 +13,8 @@ The kept quote is the ORIGINAL slice session.text[start:end] (offsets are Python
 code-point indices into the stored text), so a reader can always re-check it.
 
 SPEAKER ATTRIBUTION is done here, from the session's source_type and turn labels,
-never taken from the model:
+never taken from the model. A lawyer_message or assistant_reply has one author: its
+"Label: ..." lines are headings and are ignored. Elsewhere:
   - the quote must lie inside ONE turn ("Label: ..." lines, app.memory.chunking), else
     'quote_spans_turns';
   - if the model names a speaker and the quote's turn has a label, they must match,
@@ -22,7 +23,7 @@ never taken from the model:
     any other label -> client in a client_conversation session, unknown elsewhere. No
     label: lawyer_message -> lawyer, assistant_reply -> assistant, else unknown;
   - ALLOWED_ROLES: a client_statement only from a client turn of a client_conversation
-    session; a lawyer_opinion only from a lawyer turn/message; otherwise
+    session; a lawyer_opinion only from a lawyer turn/message or a manual_note; otherwise
     'role_not_allowed'.
 
 SUPERSESSION (plan_supersession). Facts are grouped by (subject_key, fact_type,
@@ -49,7 +50,7 @@ from fastapi import Depends, HTTPException, Request
 
 from app.config import Settings
 from app.dependencies import get_settings
-from app.memory.chunking import MIN_TURNS, find_turns
+from app.memory.chunking import MIN_TURNS, find_turns, turn_note
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +63,14 @@ MAX_SUBJECT = 200
 # fact_type -> (allowed source_types, allowed speaker roles). None = any.
 ALLOWED_ROLES: dict[str, tuple[frozenset[str] | None, frozenset[str] | None]] = {
     "client_statement": (frozenset({"client_conversation"}), frozenset({"client"})),
-    "lawyer_opinion": (frozenset({"client_conversation", "lawyer_message"}), frozenset({"lawyer"})),
+    # manual_note: the user's own notes. Nobody is labelled there, so the role stays "unknown".
+    "lawyer_opinion": (frozenset({"client_conversation", "lawyer_message", "manual_note"}),
+                       frozenset({"lawyer", "unknown"})),
     "deadline_todo": (None, None),
     "document": (None, None),
 }
+# In a speaker's name: the other party's people. A lawyer of theirs given only by name cannot be told apart.
+_OTHER_SIDE = ("对方", "对家", "opposing", "other side")
 _ROLE_BY_SOURCE_TYPE = {"lawyer_message": "lawyer", "assistant_reply": "assistant"}
 
 
@@ -88,6 +93,7 @@ class Turn:
     start: int
     end: int
     label: str
+    note: str = ""      # in brackets after the label; not part of the name
 
 
 @dataclass(frozen=True)
@@ -226,13 +232,15 @@ def turn_spans(text: str) -> tuple[Turn, ...]:
     out = []
     for i, (pos, label) in enumerate(turns):
         nxt = turns[i + 1][0] if i + 1 < len(turns) else len(text)
-        out.append(Turn(pos, nxt, label))
+        out.append(Turn(pos, nxt, label, turn_note(text, pos)))
     return tuple(out)
 
 
 def label_role(label: str, source_type: str, lawyer_labels: list[str],
                assistant_labels: list[str]) -> str:
     low = label.casefold()
+    if any(p in low for p in _OTHER_SIDE):          # "对方律师" is a lawyer, but not this client's
+        return "unknown"
     if any(p.casefold() in low for p in lawyer_labels if p):
         return "lawyer"
     if any(p.casefold() in low for p in assistant_labels if p):
@@ -240,21 +248,44 @@ def label_role(label: str, source_type: str, lawyer_labels: list[str],
     return "client" if source_type == "client_conversation" else "unknown"
 
 
+def turn_role(turn: Turn, source_type: str, lawyer_labels: list[str], assistant_labels: list[str]) -> str:
+    """label_role, unless a note in brackets speaks about the role: "林志远（律师）" is the lawyer;
+    "黄女士（打断律师）" only mentions one, so nobody is assumed."""
+    role = label_role(turn.label, source_type, lawyer_labels, assistant_labels)
+    if role in ("lawyer", "assistant") or not turn.note:
+        return role
+    note = turn.note.casefold()
+    for labels, named in ((lawyer_labels, "lawyer"), (assistant_labels, "assistant")):
+        if any(note == p.casefold() for p in labels if p):
+            return named
+    if any(p.casefold() in note for p in [*lawyer_labels, *assistant_labels] if p):
+        return "unknown"
+    return role
+
+
 def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[str],
               assistant_labels: list[str]) -> tuple[str | None, str] | str:
     """(speaker_label, role) for the quote at [start, end), or a drop reason."""
-    if session.turns:
+    # A letter or an assistant reply has ONE author. "Date: ..." or "1. Deadline: ..." in it
+    # is a heading, not a speaker (2026-12-22: 7 of 14 facts of one letter were lost that way).
+    if session.turns and session.source_type not in _ROLE_BY_SOURCE_TYPE:
         first = next((t for t in session.turns if t.start <= start < t.end), None)
         last = next((t for t in session.turns if t.start < end <= t.end), None)
         if first is not last:
             return "quote_spans_turns"
         if first is not None:
-            return first.label, label_role(first.label, session.source_type,
-                                           lawyer_labels, assistant_labels)
+            return first.label, turn_role(first, session.source_type, lawyer_labels, assistant_labels)
     return None, _ROLE_BY_SOURCE_TYPE.get(session.source_type, "unknown")
 
 
+def _bare(speaker: str) -> str:
+    """The speaker without a trailing note in brackets, as find_turns gives the label."""
+    return re.sub(r"\s*[（(][^()（）]*[)）]\s*$", "", speaker).strip()
+
+
 def fact_type_allowed(fact_type: str, source_type: str, role: str) -> bool:
+    if role == "unknown" and fact_type == "lawyer_opinion":
+        return source_type == "manual_note"
     sources, roles = ALLOWED_ROLES[fact_type]
     return (sources is None or source_type in sources) and (roles is None or role in roles)
 
@@ -291,7 +322,23 @@ def validate_candidates(session: SessionInput, out: ExtractionOutput, *, min_quo
             rep.dropped[who] += 1
             continue
         label, role = who
-        if c.speaker and label is not None and c.speaker.strip() != label.strip():
+        author = _ROLE_BY_SOURCE_TYPE.get(session.source_type)
+        if c.speaker and (author or session.source_type == "manual_note"):
+            # One author, but the model says these are someone else's words (a quoted demand, a
+            # pasted chat): never the author's. The reverse is not caught: a quote for which the
+            # model names nobody counts as the author's.
+            named = label_role(c.speaker, session.source_type, lawyer_labels, assistant_labels)
+            # The name stays on the fact (if it is in the text), whoever it is: it shows whose
+            # words these are, also where the role cannot (the other party's lawyer).
+            # Longer than a turn label (24) is not a name, and the column holds 100.
+            name = normalise_ws(c.speaker)[0].strip()
+            label = name if name and len(name) <= 24 and name in norm[0] else None
+            if named != (author or "lawyer"):
+                role = "unknown"
+                if c.fact_type == "lawyer_opinion":
+                    rep.dropped["role_not_allowed"] += 1
+                    continue
+        elif c.speaker and label is not None and _bare(c.speaker) != label.strip():
             rep.dropped["speaker_mismatch"] += 1
             continue
         if not fact_type_allowed(c.fact_type, session.source_type, role):
@@ -522,7 +569,7 @@ class FakeFactExtractor:
             sent = content[:cut].strip()
             if not sent:
                 continue
-            role = label_role(t.label, session.source_type, self.lawyer_labels, self.assistant_labels)
+            role = turn_role(t, session.source_type, self.lawyer_labels, self.assistant_labels)
             ftype = {"client": "client_statement", "lawyer": "lawyer_opinion"}.get(role)
             if ftype:
                 out.append(CandidateFact(ftype, sent, sent, speaker=t.label))
@@ -570,6 +617,15 @@ def _parse_date(v) -> date | None:
         return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return None
+
+
+def payload_readable(payload: str) -> bool:
+    """The reply is {"facts": [...]} (an empty list is an answer; prose or a cut-off reply is not)."""
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("facts"), list)
 
 
 def parse_openai_payload(payload: str) -> ExtractionOutput:

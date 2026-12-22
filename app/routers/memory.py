@@ -53,8 +53,7 @@ from app.memory.embeddings import (
 )
 from app.memory.extraction import (
     LINKS_PROMPT_VERSION, OPENAI_PROMPT_VERSION, SUBMITTED, ExtractionFailed, FactExtractor,
-    LinksPayloadError, SubmittedFactExtractor,
-    get_client_memory_extractor,
+    LinksPayloadError, SubmittedFactExtractor, get_client_memory_extractor, payload_readable,
 )
 from app.memory.index import EmbeddingModelMismatch, MemoryIndexManager
 from app.memory.schemas import (
@@ -411,6 +410,12 @@ async def extract_submitted(
     own = {s.session_id for s in await svc.list_sessions(db, scope.client_id)}
     if not set(body.payloads) <= own:
         raise HTTPException(status_code=404, detail=_SESSION_NOT_FOUND)
+    # An unreadable reply is a failed extraction, not "this session has no facts": refuse it
+    # before anything is replaced, so the submitter retries.
+    unreadable = sum(1 for p in body.payloads.values() if not payload_readable(p))
+    if unreadable:
+        raise HTTPException(status_code=422, detail=(
+            f"{unreadable} payload(s) are not a JSON object with a 'facts' list; nothing was written"))
     submitted = SubmittedFactExtractor(model=body.model, version=body.prompt_version,
                                        payloads=body.payloads)
     try:
