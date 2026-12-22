@@ -62,7 +62,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import (
     MEMORY_SOURCE_TYPES, MemoryChunkModel, MemoryClientModel, MemoryEntityModel,
     MemoryExtractionRunModel, MemoryFactEntityModel, MemoryFactModel, MemoryLinkModel,
-    MemorySessionModel, MemoryTokenClientModel,
+    MemoryLinkRunModel, MemorySessionModel, MemoryTokenClientModel,
 )
 from app.memory.chunking import split_session
 from app.memory.embeddings import MemoryEmbedder, MemoryEmbeddingUnavailable
@@ -453,6 +453,7 @@ async def remaining(db: AsyncSession, index: MemoryIndexManager, client_id: str)
         "memory_entities": await _count(MemoryEntityModel),
         "memory_fact_entities": await _count(MemoryFactEntityModel),
         "memory_links": await _count(MemoryLinkModel),
+        "memory_link_runs": await _count(MemoryLinkRunModel),
         "memory_extraction_runs": await _count(MemoryExtractionRunModel),
         "index_dir_exists": index.client_dir(client_id).exists(),
         "fact_index_dir_exists": index.base_dir(client_id, "facts").exists(),
@@ -467,7 +468,7 @@ def all_zero(rem: dict) -> bool:
 
 # Every table holding a client's data, children first. remaining() counts each of them.
 DELETE_ORDER = (
-    MemoryLinkModel, MemoryFactEntityModel, MemoryFactModel, MemoryEntityModel,
+    MemoryLinkRunModel, MemoryLinkModel, MemoryFactEntityModel, MemoryFactModel, MemoryEntityModel,
     MemoryExtractionRunModel, MemoryChunkModel, MemorySessionModel, MemoryTokenClientModel,
 )
 

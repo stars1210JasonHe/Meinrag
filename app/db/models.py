@@ -515,6 +515,23 @@ class MemoryLinkModel(Base):
     )
 
 
+class MemoryLinkRunModel(Base):
+    """The last accepted POST .../links-submitted of one client: counts only, never text.
+    facts_digest says which state of the facts the links were made from; when it differs
+    from the current one the links are out of date (links_current=false in the reads)."""
+    __tablename__ = "memory_link_runs"
+
+    client_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("memory_clients.client_id", ondelete="CASCADE"), primary_key=True)
+    facts_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    links: Mapped[int] = mapped_column(Integer, nullable=False)
+    dropped: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class MemoryExtractionRunModel(Base):
     """The last extraction of one session: counts only, never text. Holds how many
     candidates the quote check (and the other checks) dropped, per reason."""

@@ -1,4 +1,4 @@
-"""Migration b5e8c4d2f7a9 (client memory P2): upgrade -> downgrade -> upgrade on SQLite,
+"""Migrations b5e8c4d2f7a9 + d2f4a6c8e0b1 (client memory P2, link runs): upgrade -> downgrade -> upgrade on SQLite,
 and the migrated schema matches the ORM.
 
 The repository's FULL chain cannot run on SQLite (an older revision uses a
@@ -19,8 +19,9 @@ from app.db.models import Base
 
 REPO = Path(__file__).resolve().parents[1]
 P2 = {"memory_facts", "memory_entities", "memory_fact_entities", "memory_links",
-      "memory_extraction_runs"}
+      "memory_extraction_runs", "memory_link_runs"}
 REV, DOWN = "b5e8c4d2f7a9", "a7d3e9f1c2b4"
+HEAD = "d2f4a6c8e0b1"
 
 
 def _cfg() -> Config:
@@ -41,7 +42,8 @@ def _tables(url) -> set[str]:
 
 def test_single_head_and_parent():
     script = ScriptDirectory.from_config(_cfg())
-    assert script.get_heads() == [REV]
+    assert script.get_heads() == [HEAD]
+    assert script.get_revision(HEAD).down_revision == REV
     assert script.get_revision(REV).down_revision == DOWN
 
 

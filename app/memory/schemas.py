@@ -167,6 +167,31 @@ class ExtractSubmittedRequest(BaseModel):
         return v.strip()
 
 
+class LinksInput(BaseModel):
+    """GET .../links-input: all facts of the client, numbered, and the prompt that asks
+    which statement replaces which."""
+    client_id: str
+    prompt_version: str
+    facts_digest: str
+    facts: int
+    messages: list[ChatMessage]      # empty when the client has no facts
+
+
+class LinksSubmittedRequest(BaseModel):
+    """POST .../links-submitted. `payload` is the model's RAW reply to links-input."""
+    model: NoNulStr = Field(..., min_length=1, max_length=100)
+    prompt_version: NoNulStr = Field(..., min_length=1, max_length=100)
+    facts_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    payload: NoNulStr = Field(..., min_length=1)
+
+
+class LinksReport(BaseModel):
+    facts: int
+    submitted: int
+    links_total: int
+    dropped: dict[str, int]          # malformed, unknown_number, duplicate, not_newer, client_vs_lawyer
+
+
 class SessionCreated(SessionSummary):
     extraction: ExtractionOutcome
 
@@ -203,6 +228,7 @@ class FactOut(BaseModel):
 class FactsResponse(BaseModel):
     client_id: str
     dropped_at_read: int             # facts whose quote failed the read-time re-check
+    links_current: bool              # false: supersedes/status may miss the latest facts
     facts: list[FactOut]
 
 
@@ -214,12 +240,14 @@ class TimelineItem(FactOut):
 class TimelineResponse(BaseModel):
     client_id: str
     dropped_at_read: int
+    links_current: bool
     items: list[TimelineItem]
 
 
 class OpenItemsResponse(BaseModel):
     client_id: str
     dropped_at_read: int
+    links_current: bool
     items: list[FactOut]
 
 
@@ -248,6 +276,7 @@ class GraphEdge(BaseModel):
 
 class GraphResponse(BaseModel):
     client_id: str
+    links_current: bool
     nodes: list[GraphNode]
     edges: list[GraphEdge]
     sessions_extracted: int
