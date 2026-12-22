@@ -299,6 +299,41 @@ def test_headings_of_a_letter_are_not_speakers(source_type, kind, kept, role):
     assert len(rep.kept) == kept and [f.speaker_role for f in rep.kept] == [role] * kept
 
 
+QUOTING = """宋先生：
+日期：2026年6月16日
+对方来函转述如下：
+卢先生：要么四百八十万，要么退还定金，协议作废。
+我的意见：不要口头答应任何加价。
+"""
+
+
+def _one(text, source_type, kind, quote, speaker):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    rep = validate_candidates(SessionInput("s", text, source_type, datetime(2026, 6, 16), turn_spans(text)),
+                              ExtractionOutput([CandidateFact(kind, "x", quote, speaker=speaker)]), min_quote_chars=8,
+                              lawyer_labels=["律师"], assistant_labels=["助理"])
+    return [f.speaker_role for f in rep.kept]
+
+
+def test_someone_elses_words_in_a_letter_are_not_the_lawyers():
+    demand, own = "要么四百八十万，要么退还定金", "不要口头答应任何加价"
+    for source in ("lawyer_message", "manual_note"):
+        assert _one(QUOTING, source, "lawyer_opinion", demand, "卢先生") == []
+        assert _one(QUOTING, source, "deadline_todo", demand, "卢先生") == ["unknown"]
+    assert _one(QUOTING, "assistant_reply", "deadline_todo", demand, "卢先生") == ["unknown"]
+    assert _one(QUOTING, "lawyer_message", "lawyer_opinion", own, None) == ["lawyer"]            # controls
+    assert _one(QUOTING, "lawyer_message", "lawyer_opinion", own, "林律师") == ["lawyer"]
+
+
+def test_unknown_speaker_gives_an_opinion_only_in_a_note():
+    text, quote = "我觉得五十万就可以了，官司肯定赢，材料不用准备。", "官司肯定赢，材料不用准备"
+    assert _one(text, "client_conversation", "lawyer_opinion", quote, None) == []
+    assert _one("开场白：无\n" + text, "client_conversation", "lawyer_opinion", quote, None) == []
+    assert _one(text, "manual_note", "lawyer_opinion", quote, None) == ["unknown"]
+
+
 # ─── 409: provider gate, disabled, stale prompt ──────────────────────────────
 def test_extract_is_409_under_submitted(sub):
     cid = sub.client()

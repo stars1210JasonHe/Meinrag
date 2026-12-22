@@ -260,6 +260,8 @@ def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[s
 
 
 def fact_type_allowed(fact_type: str, source_type: str, role: str) -> bool:
+    if role == "unknown" and fact_type == "lawyer_opinion":
+        return source_type == "manual_note"
     sources, roles = ALLOWED_ROLES[fact_type]
     return (sources is None or source_type in sources) and (roles is None or role in roles)
 
@@ -296,6 +298,17 @@ def validate_candidates(session: SessionInput, out: ExtractionOutput, *, min_quo
             rep.dropped[who] += 1
             continue
         label, role = who
+        author = _ROLE_BY_SOURCE_TYPE.get(session.source_type)
+        if c.speaker and (author or session.source_type == "manual_note"):
+            # One author, but the model says these are someone else's words (a quoted demand, a
+            # pasted chat): never the author's. The reverse is not caught: a quote for which the
+            # model names nobody counts as the author's.
+            named = label_role(c.speaker, session.source_type, lawyer_labels, assistant_labels)
+            if named != (author or "lawyer"):
+                label, role = None, "unknown"
+                if c.fact_type == "lawyer_opinion":
+                    rep.dropped["role_not_allowed"] += 1
+                    continue
         if c.speaker and label is not None and c.speaker.strip() != label.strip():
             rep.dropped["speaker_mismatch"] += 1
             continue
