@@ -288,6 +288,16 @@ def test_the_new_date_is_never_only_among_the_changed_ones(case):
     assert [(i["text"], i["act_by"]) for i in o["items"]][0] == (EVIDENCE, "2026-04-28") and o["changed_items"] == []
 
 
+def test_a_change_to_part_without_a_date_leaves_the_deadline_where_it_was(case):
+    env, cid, send = case
+    new = "答辩状律师自己写"
+    later = _later(env, cid, "律师：答辩状我自己来写，你不用管。\n客户：好的，我知道了。\n",
+                   _fact("deadline_todo", new, "答辩状我自己来写"))
+    assert later(EVIDENCE, new, kind="part", still="证据目录照旧5月10日前交") == {"amends": 1}
+    o = env.get(cid, "open-items")
+    assert (EVIDENCE, "2026-05-10") in [(i["text"], i["act_by"]) for i in o["items"]] and o["changed_items"] == []
+
+
 def test_a_replaced_deadline_that_is_disputed_again_comes_back(case):
     env, cid, send = case
     new = "开庭改到7月1日"
