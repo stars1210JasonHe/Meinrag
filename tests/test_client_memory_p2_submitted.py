@@ -327,6 +327,17 @@ def test_someone_elses_words_in_a_letter_are_not_the_lawyers():
     assert _one(QUOTING, "lawyer_message", "lawyer_opinion", own, "林律师") == ["lawyer"]
 
 
+def test_a_note_in_brackets_does_not_hide_the_speaker():
+    text = ("林律师：修复报价是多少？\n黄女士（插话）：装修公司估的是一万八千五，单子在我手机里。\n"
+            "林律师：好，请尽快发给我一份。\nLi (phone): I will send it tomorrow morning.\n")
+    q = "装修公司估的是一万八千五"
+    for speaker in ("黄女士（插话）", "黄女士", None):
+        assert _one(text, "client_conversation", "client_statement", q, speaker) == ["client"]
+    assert _one(text, "client_conversation", "client_statement", q, "林律师") == []               # control: wrong name
+    assert _one(text, "client_conversation", "lawyer_opinion", q, None) == []                    # was the lawyer's turn
+    assert _one(text, "client_conversation", "client_statement", "I will send it tomorrow", "Li (phone)") == ["client"]
+
+
 def test_unknown_speaker_gives_an_opinion_only_in_a_note():
     text, quote = "我觉得五十万就可以了，官司肯定赢，材料不用准备。", "官司肯定赢，材料不用准备"
     assert _one(text, "client_conversation", "lawyer_opinion", quote, None) == []

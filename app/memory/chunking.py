@@ -21,11 +21,13 @@ from dataclasses import dataclass
 
 # A turn line: optional indent, a short label without sentence punctuation, then an
 # ASCII or full-width colon. The label may contain spaces ("Lawyer Wang") but not
-# start with one. 1-24 chars keeps "注意：本条..." style prose lines rare but possible;
+# start with one. A short note in brackets may follow it ("黄女士（插话）：", "Li (phone):");
+# it is not part of the label. Without this such a line stayed in the PREVIOUS speaker's
+# turn (2026-12-22: 155 lines, in 20 of 36 evaluation sessions). 1-24 chars keeps "注意：本条..." style prose lines rare but possible;
 # MIN_TURNS guards against a single such line turning prose into "turns".
 _TURN_LINE = re.compile(
     r"^[ \t]*(?P<label>[^\s:：。，,.!?！？；;\"“”'‘’()（）\[\]【】][^\n:：。，,.!?！？；;\"“”()（）\[\]【】]{0,23})"
-    r"[ \t]*[:：]",
+    r"[ \t]*(?:[（(][^\n:：()（）]{1,12}[)）][ \t]*)?[:：]",
     re.MULTILINE,
 )
 MIN_TURNS = 2

@@ -259,6 +259,11 @@ def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[s
     return None, _ROLE_BY_SOURCE_TYPE.get(session.source_type, "unknown")
 
 
+def _bare(speaker: str) -> str:
+    """The speaker without a trailing note in brackets, as find_turns gives the label."""
+    return re.sub(r"\s*[（(][^()（）]*[)）]\s*$", "", speaker).strip()
+
+
 def fact_type_allowed(fact_type: str, source_type: str, role: str) -> bool:
     if role == "unknown" and fact_type == "lawyer_opinion":
         return source_type == "manual_note"
@@ -309,7 +314,7 @@ def validate_candidates(session: SessionInput, out: ExtractionOutput, *, min_quo
                 if c.fact_type == "lawyer_opinion":
                     rep.dropped["role_not_allowed"] += 1
                     continue
-        if c.speaker and label is not None and c.speaker.strip() != label.strip():
+        if c.speaker and label is not None and _bare(c.speaker) != label.strip():
             rep.dropped["speaker_mismatch"] += 1
             continue
         if not fact_type_allowed(c.fact_type, session.source_type, role):
