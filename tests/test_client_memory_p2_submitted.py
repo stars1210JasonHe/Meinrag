@@ -338,6 +338,35 @@ def test_a_note_in_brackets_does_not_hide_the_speaker():
     assert _one(text, "client_conversation", "client_statement", "I will send it tomorrow", "Li (phone)") == ["client"]
 
 
+def test_a_role_in_the_brackets_counts():
+    text = "黄女士：我想问问押金的事情。\n林志远（律师）：我建议先不要签这份协议。\n黄女士（打断律师）：可是我已经签过字了呀。\n"
+    own, cut_in = "我建议先不要签这份协议", "可是我已经签过字了呀"
+    assert _one(text, "client_conversation", "client_statement", own, "林志远（律师）") == []
+    assert _one(text, "client_conversation", "lawyer_opinion", own, "林志远（律师）") == ["lawyer"]
+    assert _one(text, "client_conversation", "client_statement", cut_in, "黄女士（打断律师）") == []
+    assert _one(text, "client_conversation", "deadline_todo", cut_in, None) == ["unknown"]
+
+
+@pytest.mark.parametrize("who,role", [("对方律师", "unknown"), ("贾律师", "lawyer"), ("卢先生", "unknown")])
+def test_quoted_words_in_a_letter_keep_the_name(who, role):
+    from datetime import datetime
+
+    from app.memory.extraction import CandidateFact, ExtractionOutput, turn_spans, validate_candidates
+    text = f"日期：2026年6月16日\n{who}：请在六月二十号之前退还全部定金。\n"
+
+    def kept(kind, speaker):
+        rep = validate_candidates(
+            SessionInput("s", text, "lawyer_message", datetime(2026, 6, 16), turn_spans(text)),
+            ExtractionOutput([CandidateFact(kind, "x", "请在六月二十号之前退还全部定金", speaker=speaker)]),
+            min_quote_chars=8, lawyer_labels=["律师"], assistant_labels=["助理"])
+        return [(f.speaker_role, f.speaker) for f in rep.kept]
+    assert kept("deadline_todo", who) == [(role, who)]
+    assert kept("lawyer_opinion", who) == ([(role, who)] if role == "lawyer" else [])
+    assert kept("deadline_todo", "不在信里的人") == [("unknown", None)]                    # an invented name is not stored
+    long = f"日期：2026年6月16日 {who}：请在六月二十号之前退还全部定金。"                          # in the text, but no name
+    assert [s for _, s in kept("deadline_todo", long)] == [None]
+
+
 def test_unknown_speaker_gives_an_opinion_only_in_a_note():
     text, quote = "我觉得五十万就可以了，官司肯定赢，材料不用准备。", "官司肯定赢，材料不用准备"
     assert _one(text, "client_conversation", "lawyer_opinion", quote, None) == []

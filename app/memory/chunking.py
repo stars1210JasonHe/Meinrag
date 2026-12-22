@@ -27,7 +27,7 @@ from dataclasses import dataclass
 # MIN_TURNS guards against a single such line turning prose into "turns".
 _TURN_LINE = re.compile(
     r"^[ \t]*(?P<label>[^\s:：。，,.!?！？；;\"“”'‘’()（）\[\]【】][^\n:：。，,.!?！？；;\"“”()（）\[\]【】]{0,23})"
-    r"[ \t]*(?:[（(][^\n:：()（）]{1,12}[)）][ \t]*)?[:：]",
+    r"[ \t]*(?:[（(](?P<note>[^\n:：()（）]{1,12})[)）][ \t]*)?[:：]",
     re.MULTILINE,
 )
 MIN_TURNS = 2
@@ -94,6 +94,12 @@ def find_turns(text: str) -> list[tuple[int, str]]:
             continue
         out.append((m.start(), label))
     return out
+
+
+def turn_note(text: str, start: int) -> str:
+    """The bracketed note of the turn line at `start` ("插话", "律师"), or ""."""
+    m = _TURN_LINE.match(text, start)
+    return (m.group("note") or "").strip() if m else ""
 
 
 def split_session(text: str, chunk_size: int, chunk_overlap: int) -> list[Chunk]:

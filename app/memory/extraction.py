@@ -50,7 +50,7 @@ from fastapi import Depends, HTTPException, Request
 
 from app.config import Settings
 from app.dependencies import get_settings
-from app.memory.chunking import MIN_TURNS, find_turns
+from app.memory.chunking import MIN_TURNS, find_turns, turn_note
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,8 @@ ALLOWED_ROLES: dict[str, tuple[frozenset[str] | None, frozenset[str] | None]] = 
     "deadline_todo": (None, None),
     "document": (None, None),
 }
+# In a speaker's name: the other party's people. A lawyer of theirs given only by name cannot be told apart.
+_OTHER_SIDE = ("对方", "对家", "opposing", "other side")
 _ROLE_BY_SOURCE_TYPE = {"lawyer_message": "lawyer", "assistant_reply": "assistant"}
 
 
@@ -91,6 +93,7 @@ class Turn:
     start: int
     end: int
     label: str
+    note: str = ""      # in brackets after the label; not part of the name
 
 
 @dataclass(frozen=True)
@@ -229,18 +232,35 @@ def turn_spans(text: str) -> tuple[Turn, ...]:
     out = []
     for i, (pos, label) in enumerate(turns):
         nxt = turns[i + 1][0] if i + 1 < len(turns) else len(text)
-        out.append(Turn(pos, nxt, label))
+        out.append(Turn(pos, nxt, label, turn_note(text, pos)))
     return tuple(out)
 
 
 def label_role(label: str, source_type: str, lawyer_labels: list[str],
                assistant_labels: list[str]) -> str:
     low = label.casefold()
+    if any(p in low for p in _OTHER_SIDE):          # "对方律师" is a lawyer, but not this client's
+        return "unknown"
     if any(p.casefold() in low for p in lawyer_labels if p):
         return "lawyer"
     if any(p.casefold() in low for p in assistant_labels if p):
         return "assistant"
     return "client" if source_type == "client_conversation" else "unknown"
+
+
+def turn_role(turn: Turn, source_type: str, lawyer_labels: list[str], assistant_labels: list[str]) -> str:
+    """label_role, unless a note in brackets speaks about the role: "林志远（律师）" is the lawyer;
+    "黄女士（打断律师）" only mentions one, so nobody is assumed."""
+    role = label_role(turn.label, source_type, lawyer_labels, assistant_labels)
+    if role in ("lawyer", "assistant") or not turn.note:
+        return role
+    note = turn.note.casefold()
+    for labels, named in ((lawyer_labels, "lawyer"), (assistant_labels, "assistant")):
+        if any(note == p.casefold() for p in labels if p):
+            return named
+    if any(p.casefold() in note for p in [*lawyer_labels, *assistant_labels] if p):
+        return "unknown"
+    return role
 
 
 def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[str],
@@ -254,8 +274,7 @@ def attribute(session: SessionInput, start: int, end: int, lawyer_labels: list[s
         if first is not last:
             return "quote_spans_turns"
         if first is not None:
-            return first.label, label_role(first.label, session.source_type,
-                                           lawyer_labels, assistant_labels)
+            return first.label, turn_role(first, session.source_type, lawyer_labels, assistant_labels)
     return None, _ROLE_BY_SOURCE_TYPE.get(session.source_type, "unknown")
 
 
@@ -309,12 +328,17 @@ def validate_candidates(session: SessionInput, out: ExtractionOutput, *, min_quo
             # pasted chat): never the author's. The reverse is not caught: a quote for which the
             # model names nobody counts as the author's.
             named = label_role(c.speaker, session.source_type, lawyer_labels, assistant_labels)
+            # The name stays on the fact (if it is in the text), whoever it is: it shows whose
+            # words these are, also where the role cannot (the other party's lawyer).
+            # Longer than a turn label (24) is not a name, and the column holds 100.
+            name = normalise_ws(c.speaker)[0].strip()
+            label = name if name and len(name) <= 24 and name in norm[0] else None
             if named != (author or "lawyer"):
-                label, role = None, "unknown"
+                role = "unknown"
                 if c.fact_type == "lawyer_opinion":
                     rep.dropped["role_not_allowed"] += 1
                     continue
-        if c.speaker and label is not None and _bare(c.speaker) != label.strip():
+        elif c.speaker and label is not None and _bare(c.speaker) != label.strip():
             rep.dropped["speaker_mismatch"] += 1
             continue
         if not fact_type_allowed(c.fact_type, session.source_type, role):
@@ -545,7 +569,7 @@ class FakeFactExtractor:
             sent = content[:cut].strip()
             if not sent:
                 continue
-            role = label_role(t.label, session.source_type, self.lawyer_labels, self.assistant_labels)
+            role = turn_role(t, session.source_type, self.lawyer_labels, self.assistant_labels)
             ftype = {"client": "client_statement", "lawyer": "lawyer_opinion"}.get(role)
             if ftype:
                 out.append(CandidateFact(ftype, sent, sent, speaker=t.label))
