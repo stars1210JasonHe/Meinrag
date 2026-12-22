@@ -189,7 +189,9 @@ class LinksReport(BaseModel):
     facts: int
     submitted: int
     links_total: int
-    dropped: dict[str, int]          # malformed, unknown_number, duplicate, not_newer, client_vs_lawyer
+    by_relation: dict[str, int]
+    kept_decisions: int              # links the lawyer had decided; a submission never changes them
+    dropped: dict[str, int]          # malformed, unknown_number, duplicate, not_newer
 
 
 class SessionCreated(SessionSummary):
@@ -200,6 +202,28 @@ class ExtractorInfo(BaseModel):
     provider: str
     model: str
     version: str
+
+
+class StatementNote(BaseModel):
+    """The other statement of a link, as shown next to a fact. changed / still_holds and the
+    dates are model output; text and quote are the other statement's own."""
+    link_id: str
+    relation: Literal["supersedes", "amends", "disputed", "unsure", "rejected"]
+    fact_id: str
+    session_id: str
+    text: str
+    quote: str | None                # null: the stored quote failed the read-time re-check
+    speaker_role: str
+    stated_at: datetime
+    status: FactStatus
+    changed: str | None
+    still_holds: str | None
+    old_date: _date | None
+    new_date: _date | None
+    date_alert: Literal["earlier", "unknown"] | None   # the older date may be too late
+    decided_by: str | None
+    decided_words: str | None
+    decided_at: datetime | None
 
 
 class FactOut(BaseModel):
@@ -221,6 +245,8 @@ class FactOut(BaseModel):
     quote_end: int
     supersedes: list[str]
     superseded_by: list[str]
+    changed_by: list[StatementNote]  # newer statements about this one, newest first
+    changes: list[StatementNote]     # older statements this one is about
     entities: list[str]
     extractor: ExtractorInfo
 
@@ -244,11 +270,46 @@ class TimelineResponse(BaseModel):
     items: list[TimelineItem]
 
 
+class OpenItem(FactOut):
+    act_by: _date | None             # the date that counts now; unsettled = the earliest anyone gives
+    date_alert: Literal["earlier", "unknown"] | None
+
+
+class ToConfirm(BaseModel):
+    """Someone other than the lawyer changed what the lawyer said. new.link_id is what
+    POST .../links/{link_id}/decision takes."""
+    old_fact_id: str
+    old_text: str
+    old_speaker_role: str
+    old_stated_at: datetime
+    new: StatementNote
+
+
 class OpenItemsResponse(BaseModel):
     client_id: str
     dropped_at_read: int
     links_current: bool
-    items: list[FactOut]
+    items: list[OpenItem]            # possibly earlier dates first, then by act_by
+    changed_items: list[OpenItem]    # their successor is in items
+    to_confirm: list[ToConfirm]
+
+
+class LinkDecisionRequest(BaseModel):
+    """What the lawyer said about one link, in the lawyer's own words."""
+    decision: Literal["confirm", "reject", "unrelated", "reopen"]
+    decided_by: NoNulStr = Field(..., min_length=1, max_length=100, pattern=r"\S")
+    words: NoNulStr = Field(..., min_length=1, max_length=2000, pattern=r"\S")
+    whole: bool | None = None        # confirm only; null = whole unless part still holds
+
+
+class LinkDecisionReport(BaseModel):
+    link_id: str
+    relation: str
+    decided: bool
+    old_fact_id: str
+    old_status: FactStatus
+    new_fact_id: str
+    new_status: FactStatus
 
 
 class GraphNode(BaseModel):
@@ -270,7 +331,7 @@ class GraphNode(BaseModel):
 class GraphEdge(BaseModel):
     source: str
     target: str
-    kind: Literal["supersedes", "mentions"]
+    kind: Literal["supersedes", "amends", "disputed", "unsure", "rejected", "mentions"]
     reason: str | None
 
 
@@ -288,6 +349,14 @@ class GraphResponse(BaseModel):
 class RecallCRequest(BaseModel):
     query: NoNulStr = Field(..., min_length=1, max_length=2000)
     k: int | None = Field(None, ge=1, le=50)     # None = CLIENT_MEMORY_RECALL_C_K
+
+
+class PassageNote(BaseModel):
+    fact_id: str
+    text: str
+    status: FactStatus
+    changed_by: list[StatementNote]
+    changes: list[StatementNote]
 
 
 class RecallCPassage(BaseModel):
@@ -308,6 +377,7 @@ class RecallCPassage(BaseModel):
     vector_score: float | None
     bm25_rank: int | None
     bm25_score: float | None
+    notes: list[PassageNote]         # statements in this passage that a link says something about
 
 
 class FactHit(BaseModel):

@@ -492,7 +492,16 @@ class MemoryFactEntityModel(Base):
 
 
 class MemoryLinkModel(Base):
-    """from_fact supersedes to_fact. The only relation kept (design v0.5 §3)."""
+    """from_fact (newer) says something about to_fact (older). Nothing is hidden because of a
+    link: the reads show the older statement with a note.
+      supersedes  the whole older statement no longer holds
+      amends      part of it changed; still_holds says what is left
+      disputed    someone other than the lawyer changed what the lawyer said: waits for the lawyer
+      unsure      may be related, nobody has confirmed how
+      rejected    the lawyer does not adopt this change (this pair only: the newer statement may
+                  hold other things, so its status never changes)
+      unrelated   the lawyer said the two have nothing to do with each other (no note)
+    changed / still_holds / old_date / new_date are model output (display and ordering only)."""
     __tablename__ = "memory_links"
 
     link_id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -504,11 +513,21 @@ class MemoryLinkModel(Base):
         String(32), ForeignKey("memory_facts.fact_id", ondelete="CASCADE"), nullable=False)
     relation: Mapped[str] = mapped_column(String(16), nullable=False, default="supersedes")
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    changed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    still_holds: Mapped[str | None] = mapped_column(Text, nullable=True)
+    old_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    new_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # The relation before the lawyer decided (NULL = not decided), so a decision can be undone.
+    relation_before: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    decided_words: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
-        CheckConstraint("relation IN ('supersedes')", name="ck_memory_link_relation"),
+        CheckConstraint("relation IN ('supersedes', 'amends', 'disputed', 'unsure', 'rejected', 'unrelated')",
+                        name="ck_memory_link_relation"),
         CheckConstraint("from_fact_id <> to_fact_id", name="ck_memory_link_not_self"),
         UniqueConstraint("from_fact_id", "to_fact_id", "relation", name="uq_memory_link"),
         Index("ix_memory_links_client", "client_id"),

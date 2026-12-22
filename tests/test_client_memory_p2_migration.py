@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 P2 = {"memory_facts", "memory_entities", "memory_fact_entities", "memory_links",
       "memory_extraction_runs", "memory_link_runs"}
 REV, DOWN = "b5e8c4d2f7a9", "a7d3e9f1c2b4"
-HEAD = "d2f4a6c8e0b1"
+HEAD, RUNS = "f6b8d0e2a4c3", "d2f4a6c8e0b1"
 
 
 def _cfg() -> Config:
@@ -43,7 +43,8 @@ def _tables(url) -> set[str]:
 def test_single_head_and_parent():
     script = ScriptDirectory.from_config(_cfg())
     assert script.get_heads() == [HEAD]
-    assert script.get_revision(HEAD).down_revision == REV
+    assert script.get_revision(HEAD).down_revision == RUNS
+    assert script.get_revision(RUNS).down_revision == REV
     assert script.get_revision(REV).down_revision == DOWN
 
 

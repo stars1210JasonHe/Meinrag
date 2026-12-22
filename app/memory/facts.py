@@ -195,23 +195,77 @@ async def _ordered_facts(db: AsyncSession, client_id: str) -> list[MemoryFactMod
 
 def _ref(f: MemoryFactModel) -> FactRef:
     return FactRef(f.fact_id, f.session_id, f.fact_type, f.speaker_role, f.subject_key, f.exclusive,
-                   f.stated_at, f.quote_start)
+                   f.stated_at, f.quote_start, f.quote, f.due_date)
 
 
 def _set_superseded(facts, links) -> None:
-    superseded = {lk.to_fact_id for lk in links}
+    superseded = {lk.to_fact_id for lk in links if lk.relation == "supersedes"}
     for f in facts:
         if f.fact_id in superseded:
             f.status = "superseded"
         elif f.status == "superseded":
-            f.status = base_status(f.fact_type)      # its successor went away
+            f.status = base_status(f.fact_type)      # the link that said so went away
 
 
-def _add_links(db, client_id, facts, links) -> None:
-    _set_superseded(facts, links)
+def _add_links(db, client_id, facts, links, decided=()) -> None:
+    _set_superseded(facts, [*decided, *links])
     for lk in links:
         db.add(MemoryLinkModel(link_id=svc.new_id(), client_id=client_id, from_fact_id=lk.from_fact_id,
-                               to_fact_id=lk.to_fact_id, relation="supersedes", reason=lk.reason))
+                               to_fact_id=lk.to_fact_id, relation=lk.relation, reason=lk.reason,
+                               changed=lk.changed, still_holds=lk.still_holds,
+                               old_date=lk.old_date, new_date=lk.new_date))
+
+
+async def _require_active_in_lock(db, index, client_id, user_id) -> None:
+    status = (await db.execute(
+        select(MemoryClientModel.status).where(MemoryClientModel.client_id == client_id,
+                                               MemoryClientModel.owner_user_id == user_id)
+    )).scalar_one_or_none()
+    if status != "active" or index.is_tombstoned(client_id):
+        index.refused_writes += 1
+        await db.rollback()
+        if status in (None, "deleted"):
+            raise svc.ClientNotFound(client_id)
+        raise svc.ClientDeleting(client_id)
+
+
+class LinkNotFound(Exception):
+    """No such link for this client (or it was replaced by a newer submission)."""
+
+
+async def decide_link(db: AsyncSession, index: MemoryIndexManager, *, client_id: str, user_id: str,
+                      link_id: str, decision: str, by: str, words: str, whole: bool | None) -> dict:
+    """The lawyer settles one link. confirm: the newer statement stands (the older one is
+    superseded, or only amended when part of it still holds); reject: this
+    change is not adopted (this pair only, other links of either statement stay); unrelated: no note at all; reopen: back to the state before the decision.
+    Decided links survive later submissions; re-extracting either session removes them."""
+    async with client_write_lock(db, index, client_id):
+        await _require_active_in_lock(db, index, client_id, user_id)
+        lk = (await db.execute(select(MemoryLinkModel).where(
+            MemoryLinkModel.client_id == client_id, MemoryLinkModel.link_id == link_id))).scalar_one_or_none()
+        if lk is None or (decision == "reopen" and lk.relation_before is None):
+            await db.rollback()
+            raise LinkNotFound(link_id)
+        if decision == "reopen":
+            lk.relation, lk.relation_before = lk.relation_before, None
+            lk.decided_by = lk.decided_words = lk.decided_at = None
+        else:
+            if whole is None:
+                whole = not lk.still_holds
+            lk.relation_before = lk.relation_before or lk.relation
+            lk.relation = {"confirm": "supersedes" if whole else "amends", "reject": "rejected",
+                           "unrelated": "unrelated"}[decision]
+            lk.decided_by, lk.decided_words, lk.decided_at = by, words, datetime.now(timezone.utc)
+        await db.flush()
+        facts, links = await _ordered_facts(db, client_id), await _links(db, client_id)
+        _set_superseded(facts, links)
+        status = {f.fact_id: f.status for f in facts}
+        out = {"link_id": link_id, "relation": lk.relation, "decided": lk.decided_at is not None,
+               "old_fact_id": lk.to_fact_id, "old_status": status[lk.to_fact_id],
+               "new_fact_id": lk.from_fact_id, "new_status": status[lk.from_fact_id]}
+        await db.commit()
+    logger.info("memory link decision client=%s link=%s decision=%s", client_id, link_id, decision)
+    return out
 
 
 class StaleFacts(Exception):
@@ -247,33 +301,32 @@ async def links_current(db: AsyncSession, client_id: str, link_source: str) -> b
 
 async def submit_links(db: AsyncSession, index: MemoryIndexManager, *, client_id: str, user_id: str,
                        facts_digest: str, model: str, payload: str) -> dict:
-    """Replace ALL of the client's supersedes links by the ones in one outside reply."""
+    """Replace the client's links by the ones in one outside reply. Links the lawyer has
+    decided stay as decided."""
     pairs = parse_links_payload(payload)
     async with client_write_lock(db, index, client_id):
-        status = (await db.execute(
-            select(MemoryClientModel.status).where(MemoryClientModel.client_id == client_id,
-                                                   MemoryClientModel.owner_user_id == user_id)
-        )).scalar_one_or_none()
-        if status != "active" or index.is_tombstoned(client_id):
-            index.refused_writes += 1
-            await db.rollback()
-            if status in (None, "deleted"):
-                raise svc.ClientNotFound(client_id)
-            raise svc.ClientDeleting(client_id)
+        await _require_active_in_lock(db, index, client_id, user_id)
         facts = await _ordered_facts(db, client_id)
         if _facts_digest(facts) != facts_digest:
             await db.rollback()
             raise StaleFacts(client_id)
         links, dropped = plan_submitted_links([_ref(f) for f in facts], pairs)
-        await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id))
-        _add_links(db, client_id, facts, links)
+        await db.execute(delete(MemoryLinkModel).where(MemoryLinkModel.client_id == client_id,
+                                                       MemoryLinkModel.decided_at.is_(None)))
+        decided = await _links(db, client_id)
+        done = {(lk.from_fact_id, lk.to_fact_id) for lk in decided}
+        links = [lk for lk in links if (lk.from_fact_id, lk.to_fact_id) not in done]
+        _add_links(db, client_id, facts, links, decided)
+        kinds = Counter(lk.relation for lk in [*decided, *links])
         await db.execute(delete(MemoryLinkRunModel).where(MemoryLinkRunModel.client_id == client_id))
         db.add(MemoryLinkRunModel(client_id=client_id, facts_digest=facts_digest, model=model,
-                                  prompt_version=LINKS_PROMPT_VERSION, links=len(links), dropped=dict(dropped)))
+                                  prompt_version=LINKS_PROMPT_VERSION, links=sum(kinds.values()),
+                                  dropped=dict(dropped)))
         await db.commit()
     logger.info("memory links client=%s submitted=%d links=%d dropped=%d", client_id, len(pairs),
-                len(links), sum(dropped.values()))
-    return {"facts": len(facts), "submitted": len(pairs), "links_total": len(links), "dropped": dict(dropped)}
+                sum(kinds.values()), sum(dropped.values()))
+    return {"facts": len(facts), "submitted": len(pairs), "links_total": sum(kinds.values()),
+            "by_relation": dict(kinds), "kept_decisions": len(decided), "dropped": dict(dropped)}
 
 
 async def _write(db, index, embedder, extractor, client_id, results, vectors, old_index,
@@ -440,15 +493,58 @@ async def _entity_names(db, client_id) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in out.items()}
 
 
-def _fact_dict(f, s, links, ents) -> dict:
+def _date_alert(lk, old) -> str | None:
+    """"earlier": the newer statement gives an EARLIER date than the older one, so acting on
+    the older date is too late. "unknown": it changes a dated item without a readable date."""
+    if lk.relation in ("rejected", "unrelated") or lk.old_date is None:
+        return "unknown" if (lk.relation not in ("rejected", "unrelated") and lk.new_date
+                             and old.fact_type == "deadline_todo") else None
+    if lk.new_date is None:
+        return "unknown"
+    return "earlier" if lk.new_date < lk.old_date else None
+
+
+async def _notes(db, client_id, sessions, links) -> dict[str, dict[str, list[dict]]]:
+    """fact_id -> {"changed_by": [...], "changes": [...]}: the other statement of each link,
+    text included, so whoever shows one statement can show what became of it."""
+    if not links:
+        return {}
+    facts = {f.fact_id: f for f in (await db.execute(
+        select(MemoryFactModel).where(MemoryFactModel.client_id == client_id))).scalars()}
+    out: dict[str, dict[str, list[dict]]] = {}
+    for lk in links:
+        old, new = facts.get(lk.to_fact_id), facts.get(lk.from_fact_id)
+        if old is None or new is None or lk.relation == "unrelated":
+            continue
+        common = {"link_id": lk.link_id, "relation": lk.relation, "changed": lk.changed,
+                  "still_holds": lk.still_holds, "old_date": lk.old_date, "new_date": lk.new_date,
+                  "date_alert": _date_alert(lk, old), "decided_by": lk.decided_by,
+                  "decided_words": lk.decided_words, "decided_at": lk.decided_at}
+        for here, other, side in ((old, new, "changed_by"), (new, old, "changes")):
+            s = sessions.get(other.session_id)
+            ok = s is not None and quote_still_valid(s.text, other.quote, other.quote_start, other.quote_end)
+            out.setdefault(here.fact_id, {"changed_by": [], "changes": []})[side].append({
+                **common, "fact_id": other.fact_id, "session_id": other.session_id, "text": other.text,
+                "quote": other.quote if ok else None, "speaker_role": other.speaker_role,
+                "stated_at": other.stated_at, "status": other.status})
+    for n in out.values():
+        for side in n.values():
+            side.sort(key=lambda c: (_ts(c["stated_at"]), c["fact_id"]), reverse=True)     # newest first
+    return out
+
+
+def _fact_dict(f, s, links, ents, notes) -> dict:
     return {
         "fact_id": f.fact_id, "session_id": f.session_id, "fact_type": f.fact_type, "text": f.text,
         "speaker": f.speaker, "speaker_role": f.speaker_role, "source_type": s.source_type,
         "stated_at": f.stated_at, "event_date": f.event_date, "due_date": f.due_date,
         "status": f.status, "subject": f.subject, "exclusive": f.exclusive,
         "quote": f.quote, "quote_start": f.quote_start, "quote_end": f.quote_end,
-        "supersedes": [lk.to_fact_id for lk in links if lk.from_fact_id == f.fact_id],
-        "superseded_by": [lk.from_fact_id for lk in links if lk.to_fact_id == f.fact_id],
+        "supersedes": [lk.to_fact_id for lk in links
+                       if lk.from_fact_id == f.fact_id and lk.relation == "supersedes"],
+        "superseded_by": [lk.from_fact_id for lk in links
+                          if lk.to_fact_id == f.fact_id and lk.relation == "supersedes"],
+        **notes.get(f.fact_id, {"changed_by": [], "changes": []}),
         "entities": ents.get(f.fact_id, []),
         "extractor": {"provider": f.extractor_provider, "model": f.extractor_model,
                       "version": f.extractor_version},
@@ -468,17 +564,19 @@ async def extraction_drop_totals(db: AsyncSession, client_id: str) -> tuple[Coun
 async def list_facts(db: AsyncSession, client_id: str, *, fact_type=None, status=None) -> dict:
     facts, sessions, dropped = await _verified_facts(db, client_id, fact_type=fact_type, status=status)
     links, ents = await _links(db, client_id), await _entity_names(db, client_id)
+    notes = await _notes(db, client_id, sessions, links)
     return {"client_id": client_id, "dropped_at_read": dropped,
-            "facts": [_fact_dict(f, sessions[f.session_id], links, ents) for f in facts]}
+            "facts": [_fact_dict(f, sessions[f.session_id], links, ents, notes) for f in facts]}
 
 
 async def timeline(db: AsyncSession, client_id: str) -> dict:
     """Facts by event time: event_date when the extractor gave one, else stated_at."""
     facts, sessions, dropped = await _verified_facts(db, client_id)
     links, ents = await _links(db, client_id), await _entity_names(db, client_id)
+    notes = await _notes(db, client_id, sessions, links)
     items = []
     for f in facts:
-        d = _fact_dict(f, sessions[f.session_id], links, ents)
+        d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
         when = f.event_date or _ts(f.stated_at).date()
         d["time"] = when
         d["time_basis"] = "event_date" if f.event_date else "stated_at"
@@ -487,14 +585,56 @@ async def timeline(db: AsyncSession, client_id: str) -> dict:
     return {"client_id": client_id, "dropped_at_read": dropped, "items": [t[4] for t in items]}
 
 
+_ALERT_RANK = {"earlier": 0, "unknown": 1, None: 2}
+
+
 async def open_items(db: AsyncSession, client_id: str) -> dict:
-    facts, sessions, dropped = await _verified_facts(db, client_id, fact_type="deadline_todo",
-                                                     status="open")
+    """items: what is due. act_by is the date that counts now; while a change is not settled it
+    is the EARLIEST date anyone gives, and an item whose date may be earlier than the one on
+    record, or unclear (date_alert), comes first: following the record could be too late.
+    changed_items: deadlines replaced as a whole by one that is itself in items. A deadline of
+    which only part changed stays, with its date: twice on the list is better than missing.
+    to_confirm: what only the lawyer can settle."""
+    facts, sessions, dropped = await _verified_facts(db, client_id, fact_type="deadline_todo")
     links, ents = await _links(db, client_id), await _entity_names(db, client_id)
-    facts.sort(key=lambda f: (f.due_date is None, f.due_date or _ts(f.stated_at).date(),
-                              _ts(f.stated_at), f.quote_start))
-    return {"client_id": client_id, "dropped_at_read": dropped,
-            "items": [_fact_dict(f, sessions[f.session_id], links, ents) for f in facts]}
+    notes = await _notes(db, client_id, sessions, links)
+    listed = {f.fact_id: f.due_date for f in facts if f.status == "open"}
+    items, changed = [], []
+    for f in facts:
+        if f.status == "done":
+            continue
+        d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
+        by = [c for c in d["changed_by"] if c["relation"] != "rejected"]
+        settled = [c for c in by if c["relation"] in ("supersedes", "amends")]
+        d["date_alert"] = min((c["date_alert"] for c in by if c not in settled or c["date_alert"] == "unknown"),
+                              key=_ALERT_RANK.get, default=None)
+        replaced = any(c["relation"] == "supersedes" and c["new_date"] for c in settled)
+        d["act_by"] = min([x for x in (None if replaced else f.due_date,
+                                       *(c["new_date"] for c in by)) if x], default=None)
+        # It leaves the list only when what replaced it is on the list, with its date, and
+        # nobody has said anything else about it that is still unsettled.
+        successor = len(settled) == len(by) and any(
+            c["relation"] == "supersedes" and c["fact_id"] in listed
+            and (listed[c["fact_id"]] or not (f.due_date or c["new_date"])) for c in settled)
+        if successor:
+            changed.append(d)
+        else:
+            items.append((_ALERT_RANK[d["date_alert"]], d["act_by"] is None,
+                          d["act_by"] or _ts(f.stated_at).date(), _ts(f.stated_at), f.quote_start, d))
+    items.sort(key=lambda t: t[:5])
+    old_side = {f.fact_id: f for f in (await db.execute(
+        select(MemoryFactModel).where(MemoryFactModel.client_id == client_id))).scalars()}
+    confirm = []
+    for fid, n in notes.items():
+        f = old_side[fid]
+        for c in n["changed_by"]:
+            if c["relation"] == "disputed":
+                confirm.append((_ALERT_RANK[c["date_alert"]], _ts(f.stated_at), f.quote_start, {
+                    "old_fact_id": fid, "old_text": f.text, "old_speaker_role": f.speaker_role,
+                    "old_stated_at": f.stated_at, "new": c}))
+    confirm.sort(key=lambda t: t[:3])
+    return {"client_id": client_id, "dropped_at_read": dropped, "items": [t[5] for t in items],
+            "changed_items": changed, "to_confirm": [t[3] for t in confirm]}
 
 
 async def graph(db: AsyncSession, client_id: str) -> dict:
@@ -509,8 +649,9 @@ async def graph(db: AsyncSession, client_id: str) -> dict:
         "quote_start": f.quote_start, "quote_end": f.quote_end,
     } for f in facts]
     edges = [{"source": f"fact:{lk.from_fact_id}", "target": f"fact:{lk.to_fact_id}",
-              "kind": "supersedes", "reason": lk.reason}
-             for lk in await _links(db, client_id) if lk.from_fact_id in by_id and lk.to_fact_id in by_id]
+              "kind": lk.relation, "reason": lk.reason}
+             for lk in await _links(db, client_id)
+             if lk.relation != "unrelated" and lk.from_fact_id in by_id and lk.to_fact_id in by_id]
 
     rows = (await db.execute(
         select(MemoryFactEntityModel, MemoryEntityModel)
@@ -554,6 +695,25 @@ def _fuse_facts(vec_hits, bm_hits, rrf_k: int) -> list[tuple[str, float]]:
         for rank, (row, _) in enumerate(hits, start=1):
             score[row["fact_id"]] = score.get(row["fact_id"], 0.0) + 1.0 / (rrf_k + rank)
     return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+async def _note_passages(db: AsyncSession, client_id: str, results: list[dict]) -> int:
+    """A passage is the conversation's own words: an old date in it looks current. Put next
+    to each passage every statement in it that was changed later, or that changed another
+    one, with the other statement's text. Returns the facts dropped by the quote re-check."""
+    links = await _links(db, client_id)
+    for r in results:
+        r["notes"] = []
+    if not links or not results:
+        return 0
+    linked = {i for lk in links for i in (lk.from_fact_id, lk.to_fact_id)}
+    facts, sessions, _ = await _verified_facts(db, client_id)
+    notes = await _notes(db, client_id, sessions, links)
+    for r in results:
+        r["notes"] = [{"fact_id": f.fact_id, "text": f.text, "status": f.status, **notes[f.fact_id]}
+                      for f in facts if f.fact_id in notes and f.session_id == r["session_id"]
+                      and f.quote_start < r["end_char"] and f.quote_end > r["start_char"]]
+    return len(linked - {f.fact_id for f in facts})
 
 
 async def recall_c(
@@ -625,6 +785,7 @@ async def recall_c(
                 reached.append(ch.chunk_id)
                 added += 1
             fact_hits.append({"fact_id": fid, "score": score, "chunk_ids": reached})
+    dropped_read += await _note_passages(db, client_id, results)
     return {"client_id": client_id, "query": query, "k": k, "max_fact_passages": max_fact_passages,
             "results": results, "fact_hits": fact_hits,
             "added_via_facts": sum(1 for r in results if r["via"] == "fact"),
