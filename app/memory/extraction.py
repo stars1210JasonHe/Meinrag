@@ -514,8 +514,8 @@ def _iso_day(v) -> date | None:
 
 
 _CHANGE_WORDS = re.compile(
-    "收回|撤回|撤销|更正|纠正|修正|更新|改掉|搁置|改为|改成|改到|改在|改至|改期|更改|变更|作废|取代|代替|不再|不算|"
-    "取消|顺延|延长|延期|延至|延到|推迟|提前|宽限|不准确|有误|错|而不是|而非|不是|"
+    "收回|撤回|撤销|更正|纠正|修正|更新|改掉|搁置|改为|改成|改到|改在|改至|改期|更改|变更|作废|取代|代替|"
+    "取消|顺延|延长|延期|延至|延到|推迟|提前|宽限|有误|错|而非|[不弗]再|[不弗勿](?:算|准确)|(?<!是)[不弗勿]是|"      # 弗/勿: Shanghainese 不
     r"withdr[ae]w|correct|mistake|wrong|instead|no longer|cancel|postpone|extend|bring forward|"
     r"\b(?:moved|changed|replaced?s?)\b", re.I)
 
@@ -576,8 +576,11 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
             f"{relation}: the statement of {_ts(newer.stated_at):%Y-%m-%d %H:%M} about the one of "
             f"{_ts(older.stated_at):%Y-%m-%d %H:%M} ({LINKS_PROMPT_VERSION})",
             relation=relation, changed=_short(p.get("changed")), still_holds=still,
-            old_date=older.due_date or _iso_day(p.get("old_date")),
-            new_date=newer.due_date or _iso_day(p.get("new_date"))))
+            # due_date is when that one is due, not when the hearing it also speaks of will be
+            old_date=(older.due_date or _iso_day(p.get("old_date")) if newer.fact_type == "deadline_todo"
+                      else _iso_day(p.get("old_date")) or older.due_date),
+            new_date=(newer.due_date or _iso_day(p.get("new_date")) if older.fact_type == "deadline_todo"
+                      else _iso_day(p.get("new_date")) or newer.due_date)))
     return links, dropped
 
 

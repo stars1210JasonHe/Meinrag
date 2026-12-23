@@ -470,3 +470,233 @@ def test_decisions_are_refused_for_others_and_without_words(case):
         assert _decide(env, cid, link, "confirm", **bad).status_code == 422
     assert _by_text(env, cid)[HEARING]["status"] == "open"
     assert _decide(env, cid, link, "confirm").status_code == 200     # control
+
+
+# ─── coming_events: dated things ahead that are not to-dos ───────────────────
+SAID, SUMMONS = "客户记得8月20日开庭", "传票写明8月27日开庭"
+DINNER, TRIP = "客户8月27日请家人吃饭", "客户1月2日去过苏州"
+
+
+@pytest.fixture
+def events(env):
+    """Talk 1 (10 January): a hearing as the client remembers it, something already over, a dinner,
+    a to-do on the day of the hearing. Talk 2 (5 March): the lawyer reads the summons."""
+    cid = env.client()
+    f = lambda t, x, q, d: {**_fact(t, x, q), "event_date": d}
+    s1 = env.add(cid, "客户：我记得开庭是八月二十号。\n客户：我一月二号去过苏州。\n客户：八月二十七号我请屋里人吃饭。\n"
+                      "律师：证据目录2026-08-27之前交。\n", A_TIME)["session_id"]
+    s2 = env.add(cid, "律师：传票上写的是八月二十七号下午开庭。\n客户：好的，我晓得了。\n", B_TIME)["session_id"]
+    p1 = [f("client_statement", SAID, "我记得开庭是八月二十号", "2026-08-20"),
+          f("client_statement", TRIP, "我一月二号去过苏州", "2026-01-02"),
+          f("client_statement", DINNER, "八月二十七号我请屋里人吃饭", "2026-08-27"),
+          _fact("deadline_todo", EVIDENCE, "证据目录2026-08-27之前交", "2026-08-27")]
+    p2 = [f("document", SUMMONS, "传票上写的是八月二十七号下午开庭", "2026-08-27")]
+    r = env.submit(cid, {s: json.dumps({"facts": p}, ensure_ascii=False) for s, p in ((s1, p1), (s2, p2))})
+    assert r.status_code == 200 and r.json()["kept"] == 5, r.text
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+
+    def send(*pairs):
+        r = _send(env, cid, inp, [{"old": n[o], "new": n[w], **kw} for o, w, kw in pairs])
+        assert r.status_code == 200, r.text
+        return r.json()["by_relation"]
+    return env, cid, send
+
+
+def _coming(env, cid):
+    return [(e["text"], e["when"], e["unverified"]) for e in env.get(cid, "open-items")["coming_events"]]
+
+
+def test_a_hearing_stored_as_a_document_is_listed_apart_from_the_deadlines(events):
+    env, cid, send = events
+    assert send() == {}
+    o = env.get(cid, "open-items")
+    # on the same day as a deadline and still listed; what is over (TRIP) and the to-do are not
+    assert _coming(env, cid) == [(SAID, "2026-08-20", True), (DINNER, "2026-08-27", True), (SUMMONS, "2026-08-27", False)]
+    assert [i["text"] for i in o["items"]] == [EVIDENCE]
+    e = o["coming_events"][-1]
+    assert e["quote"] == "传票上写的是八月二十七号下午开庭" and e["session_id"] and e["stated_at"].startswith("2026-03-05")
+
+
+def test_a_replaced_or_moved_date_is_not_a_coming_event(events):
+    env, cid, send = events
+    dates = {"old_date": "2026-08-20", "new_date": "2026-08-27", "changed": "8月20日 -> 8月27日"}
+    assert send((SAID, SUMMONS, {"kind": "part", **dates, "still_holds": "在区法院开庭"})) == {"amends": 1}
+    assert [c[0] for c in _coming(env, cid)] == [DINNER, SUMMONS]
+    other = {**dates, "old_date": "2026-08-01", "still_holds": "8月20日开庭"}       # another date in it moved: it stays
+    assert send((SAID, SUMMONS, {"kind": "part", **other})) == {"amends": 1}
+    assert [c[0] for c in _coming(env, cid)] == [SAID, DINNER, SUMMONS]
+    link = _by_text(env, cid)[SAID]["changed_by"][0]["link_id"]
+    assert _decide(env, cid, link, "confirm", whole=True).json()["old_status"] == "superseded"
+    # superseded, but its row leaves only because 27 August is listed for the newer statement
+    assert [c[0] for c in _coming(env, cid)] == [DINNER, SUMMONS]
+
+
+def test_a_date_only_the_link_has_counts_once_it_is_settled(case):
+    """A client says the hearing moved (no event_date of its own). Until the lawyer decides it is
+    in to_confirm only: a bare date here would look agreed. Confirmed: it is a coming event."""
+    env, cid, send = case
+    assert send((HEARING, MOVED, {"kind": "full", "changed": "6月20日 -> 7月28日", "old_date": "2026-06-20",
+                                  "new_date": "2026-07-28"})) == {"facts": 10, "submitted": 1, "links_total": 1,
+                                                                  "by_relation": {"disputed": 1}, "kept_decisions": 0, "dropped": {}}
+    o = env.get(cid, "open-items")
+    assert o["coming_events"] == [] and [c["new"]["text"] for c in o["to_confirm"]] == [MOVED]
+    assert _decide(env, cid, o["to_confirm"][0]["new"]["link_id"], "confirm").status_code == 200
+    e, = env.get(cid, "open-items")["coming_events"]
+    assert (e["text"], e["when"], e["unverified"]) == (MOVED, "2026-07-28", True)
+    assert e["changes"][0]["decided_by"] == "林律师"
+
+
+def _one_talk_later(env, cid, text, *facts):
+    """A third talk with several facts. Returns send(*pairs) as in the fixtures."""
+    sid = env.add(cid, text, "2026-04-01T09:00:00+00:00")["session_id"]
+    r = env.submit(cid, {sid: json.dumps({"facts": list(facts)}, ensure_ascii=False)})
+    assert r.status_code == 200 and r.json()["kept"] == len(facts), r.text
+    inp = env.get(cid, "links-input")
+    n = _numbers(inp)
+
+    def send(*pairs):
+        r = _send(env, cid, inp, [{"old": n[o], "new": n[w], **kw} for o, w, kw in pairs])
+        assert r.status_code == 200, r.text
+        return r.json()["by_relation"]
+    return send
+
+
+def _rows(env, cid):
+    return [(e["text"], e["when"], e["new_date_unknown"]) for e in env.get(cid, "open-items")["coming_events"]]
+
+
+def _moved(new, old="2026-08-27", kind="full", **kw):
+    return {"kind": kind, "changed": "x", "old_date": old, "new_date": new, **kw}
+
+
+# The cases of Fermat's review of #47: a changed date must never be on no list at all.
+def test_the_hearing_moved_but_nobody_said_to_when(events):
+    env, cid, _ = events
+    off = "开庭延期，日期另行通知"
+    send = _one_talk_later(env, cid, "律师：开庭延期了，日期另行通知。\n客户：好的，我晓得了。\n",
+                           _fact("lawyer_opinion", off, "开庭延期了，日期另行通知"))
+    assert send((SUMMONS, off, _moved(None))) == {"supersedes": 1}
+    assert _rows(env, cid) == [(SAID, "2026-08-20", False), (DINNER, "2026-08-27", False), (SUMMONS, "2026-08-27", True)]
+    # moved twice, the second time without a day: the last known day stays, the first does not
+    assert send((SAID, SUMMONS, _moved("2026-08-27", "2026-08-20")), (SUMMONS, off, _moved(None))) == {"supersedes": 2}
+    assert _rows(env, cid) == [(DINNER, "2026-08-27", False), (SUMMONS, "2026-08-27", True)]
+
+
+def test_the_new_date_sits_in_a_to_do_without_a_date(events):
+    env, cid, _ = events
+    go = "准时去区法院开庭"
+    send = _one_talk_later(env, cid, "律师：开庭改到九月三号，准时去区法院。\n客户：好的，我晓得了。\n",
+                           _fact("deadline_todo", go, "开庭改到九月三号，准时去区法院"))
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[go] is None        # control
+    assert send((SUMMONS, go, _moved("2026-09-03"))) == {"supersedes": 1}
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[go] == "2026-09-03"
+    assert SUMMONS not in [r[0] for r in _rows(env, cid)]
+
+
+def test_one_sentence_moves_two_dates(events):
+    env, cid, _ = events
+    both = "开庭改到9月3日，请客改到8月10日"
+    send = _one_talk_later(env, cid, "客户：开庭改到九月三号，请客改到八月十号。\n律师：好的，我知道了。\n",
+                           {**_fact("client_statement", both, "开庭改到九月三号，请客改到八月十号"), "event_date": "2026-04-01"})
+    assert send((SAID, both, _moved("2026-09-03", "2026-08-20")), (DINNER, both, _moved("2026-08-10"))) == {"supersedes": 2}
+    assert _rows(env, cid) == [(both, "2026-08-10", False), (SUMMONS, "2026-08-27", False), (both, "2026-09-03", False)]
+
+
+@pytest.mark.parametrize("event_date", ["2026-04-01", "2026-09-03", None])       # the day of the call, the new day, none
+def test_what_the_client_heard_waits_for_the_lawyer_whatever_the_event_date(events, event_date):
+    env, cid, _ = events
+    heard = "法院来电，开庭改到9月3日"
+    send = _one_talk_later(env, cid, "客户：法院打电话来，开庭改到九月三号。\n律师：我去核实一下。\n",
+                           {**_fact("client_statement", heard, "法院打电话来，开庭改到九月三号"), "event_date": event_date})
+    assert send((SUMMONS, heard, _moved("2026-09-03"))) == {"disputed": 1}
+    listed = lambda: [r for r in _rows(env, cid) if r[0] in (SUMMONS, heard)]
+    old, new = (SUMMONS, "2026-08-27", False), (heard, "2026-09-03", False)
+    assert listed() == [old]
+    link = env.get(cid, "open-items")["to_confirm"][0]["new"]["link_id"]
+    assert _decide(env, cid, link, "reject").status_code == 200 and listed() == [old]
+    assert _decide(env, cid, link, "confirm").status_code == 200 and listed() == [new]
+    assert _decide(env, cid, link, "reopen").status_code == 200 and listed() == [old]
+
+
+@pytest.mark.parametrize("due", [None, "2026-08-27"])
+def test_a_to_do_keeps_its_settled_date_while_a_later_one_waits(events, due):
+    env, cid, _ = events
+    go, heard = "准时去区法院开庭", "听说开庭改到9月3日"
+    send = _one_talk_later(env, cid, "律师：开庭是八月二十七号，准时去区法院。\n客户：我听说开庭改到九月三号。\n",
+                           {**_fact("deadline_todo", go, "开庭是八月二十七号，准时去区法院"), "due_date": due},
+                           _fact("client_statement", heard, "我听说开庭改到九月三号"))
+    assert send((SAID, go, _moved("2026-08-27", "2026-08-20")), (go, heard, _moved("2026-09-03"))) == {"supersedes": 1, "disputed": 1}
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[go] == "2026-08-27"
+    assert SAID not in [r[0] for r in _rows(env, cid)]
+
+
+def test_a_dated_to_do_that_also_moves_the_hearing(events):
+    env, cid, _ = events
+    both = "8月15日前交材料，开庭改到9月3日"
+    send = _one_talk_later(env, cid, "律师：八月十五号前交材料，开庭改到九月三号。\n客户：好的，我晓得了。\n",
+                           {**_fact("deadline_todo", both, "八月十五号前交材料，开庭改到九月三号"), "due_date": "2026-08-15"})
+    assert send((SUMMONS, both, _moved("2026-09-03"))) == {"supersedes": 1}
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[both] == "2026-08-15"
+    rows = _rows(env, cid)
+    assert (both, "2026-09-03", False) in rows and SUMMONS not in [r[0] for r in rows]
+
+
+@pytest.mark.parametrize("kind", ["part", "full"])
+def test_the_hearing_a_dated_to_do_moved_moves_again(events, kind):
+    env, cid, _ = events
+    both, last = "8月15日前交材料，开庭改到9月3日", "开庭改到9月9日"
+    send = _one_talk_later(env, cid, "律师：八月十五号前交材料，开庭改到九月三号。\n客户：好的，我晓得了。\n律师：不对，开庭改到九月九号。\n",
+                           {**_fact("deadline_todo", both, "八月十五号前交材料，开庭改到九月三号"), "due_date": "2026-08-15"},
+                           _fact("document", last, "不对，开庭改到九月九号"))
+    sent = send((SUMMONS, both, _moved("2026-09-03")), (both, last, _moved(
+        "2026-09-09", "2026-09-03", kind, withdrawal="不对，开庭改到九月九号", still="8月15日前交材料" if kind == "part" else None)))
+    assert sent == ({"supersedes": 1, "amends": 1} if kind == "part" else {"supersedes": 2})
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[both] == "2026-08-15"
+    assert [r for r in _rows(env, cid) if r[0] in (SUMMONS, both, last)] == [(last, "2026-09-09", False)]
+
+
+def test_a_date_settled_for_one_statement_and_waiting_for_another(events):
+    env, cid, _ = events
+    heard = "法院来电，开庭改到9月3日"
+    send = _one_talk_later(env, cid, "客户：法院打电话来，开庭改到九月三号。\n律师：我去核实一下。\n",
+                           {**_fact("client_statement", heard, "法院打电话来，开庭改到九月三号"), "event_date": "2026-09-03"})
+    assert send((SAID, heard, _moved("2026-09-03", "2026-08-20")), (SUMMONS, heard, _moved("2026-09-03"))) == {"supersedes": 1, "disputed": 1}
+    listed = lambda: [r for r in _rows(env, cid) if r[0] != DINNER]
+    waiting = [(SAID, "2026-08-20", True), (SUMMONS, "2026-08-27", False)]
+    assert listed() == waiting
+    link = {c["relation"]: c["link_id"] for c in _by_text(env, cid)[heard]["changes"]}
+    assert _decide(env, cid, link["disputed"], "reject").status_code == 200 and listed() == waiting
+    # the lawyer's yes counts, also when they say no to the other link: else the date is on no list
+    assert _decide(env, cid, link["disputed"], "confirm").status_code == 200 and listed() == [(heard, "2026-09-03", False)]
+    assert _decide(env, cid, link["supersedes"], "reject").status_code == 200
+    assert listed() == [(SAID, "2026-08-20", False), (heard, "2026-09-03", False)]
+
+
+def test_a_replacement_that_names_one_of_two_dates_leaves_the_other(events):
+    env, cid, _ = events
+    both, last = "开庭改到9月3日，请客改到8月10日", "开庭再改到9月9日"
+    send = _one_talk_later(env, cid, "律师：开庭改到九月三号，请客改到八月十号。\n客户：好的，我晓得了。\n律师：不对，开庭改到九月九号。\n",
+                           _fact("document", both, "开庭改到九月三号，请客改到八月十号"),
+                           _fact("document", last, "不对，开庭改到九月九号"))
+    assert send((SUMMONS, both, _moved("2026-09-03")), (DINNER, both, _moved("2026-08-10")),
+                (both, last, _moved("2026-09-09", "2026-09-03", withdrawal="不对，开庭改到九月九号"))) == {"supersedes": 3}
+    assert [r for r in _rows(env, cid) if r[0] != SAID] == [(both, "2026-08-10", True), (last, "2026-09-09", False)]
+
+
+def test_an_unsure_date_stays_since_no_other_list_has_it(events):
+    env, cid, _ = events
+    note = "律师记得开庭是9月3日"
+    send = _one_talk_later(env, cid, "律师：我记得开庭好像是九月三号。\n客户：好的，我晓得了。\n",
+                           {**_fact("lawyer_opinion", note, "我记得开庭好像是九月三号"), "event_date": "2026-09-03"})
+    assert send((SUMMONS, note, _moved("2026-09-03", kind="?"))) == {"unsure": 1}
+    assert {(SUMMONS, "2026-08-27", False), (note, "2026-09-03", False)} <= set(_rows(env, cid))
+
+
+@pytest.mark.parametrize("words, says", [("是弗是八月二十号", False), ("是不是八月二十号", False), ("请勿再拖延了", False),
+    
+    ("期限是八月十号，弗是八月十四号", True), ("期限是八月十号，不是八月十四号", True), ("八月三十一号那个就弗算了", True),
+    ("十四号那个勿算了", True), ("期限是八月十号", False), ("期限弗晓得", False)])
+def test_words_of_change_in_shanghainese_count_like_in_mandarin(words, says):
+    assert ex._says_it_changes(words, f"现在{words}。") is says
+    assert not ex._says_it_changes(words, "另外一句话")            # it must be in the quote
