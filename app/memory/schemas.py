@@ -278,8 +278,8 @@ class OpenItem(FactOut):
 class ComingEvent(FactOut):
     """Not a deadline: something said to happen on `when`. Show it apart from items, with its
     quote and session; unverified = only someone other than the lawyer said it.
-    new_date_unknown = it was changed later and the new date is on no list: do not rely on
-    `when`, ask. One statement can have several rows, one per date."""
+    new_date_unknown = it was changed later and no settled new date for it is on a list: do not
+    rely on `when`, ask. One statement can have several rows, one per date."""
     when: _date
     unverified: bool
     new_date_unknown: bool
