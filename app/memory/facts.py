@@ -676,10 +676,12 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
 
     def replaced_on_list(fid) -> bool:
         """Every change settled, and what replaced it is on the list with its date, or was
-        itself replaced by one that is."""
+        itself replaced by one that is. A replacement that speaks of another date (the hearing
+        it also names) does not count: this one's own date would be on no list."""
         by = by_of.get(fid, ())
         return all(c["relation"] in _SETTLED for c in by) and any(
             c["relation"] == "supersedes" and c["fact_id"] in due
+            and (not due[fid] or c["old_date"] in (None, due[fid]))
             and ((c["fact_id"] in listed and bool(listed[c["fact_id"]] or not (due[fid] or c["new_date"])))
                  or replaced_on_list(c["fact_id"])) for c in by)
 
