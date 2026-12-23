@@ -588,28 +588,49 @@ async def timeline(db: AsyncSession, client_id: str) -> dict:
 _ALERT_RANK = {"earlier": 0, "unknown": 1, None: 2}
 
 
-def _coming_events(facts, sessions, links, ents, notes) -> list[dict]:
+def _coming_events(facts, sessions, links, ents, notes, todo_dates) -> list[dict]:
     """Things said to happen on a day after the one they were said on, which are not to-dos: a
     hearing is often stored as a statement or a document, and would be on no list. Not
     deadlines, and never merged with them: something else may be due on the same day.
-    A statement that was replaced, or whose date moved, is left out; the date it moved to
-    counts for the newer one, also when only the link has it (once the change is settled)."""
-    todo_undated = {f.fact_id for f in facts if f.fact_type == "deadline_todo" and not f.due_date}
+
+    A statement gives a row for its own event_date and for the new date of every SETTLED change
+    it makes (event_date may be the day of the phone call, and one sentence can move two dates).
+    A date that waits for the lawyer is in to_confirm, not here; one the lawyer rejected is
+    nowhere. One of an "unsure" link stays: no other list has it.
+    A date that was replaced or moved goes only when the date it moved to is really on a list
+    (or on the way there through a later change); else it stays, marked new_date_unknown.
+    todo_dates: fact_id -> the dates open_items shows for a to-do."""
+    none = {"changed_by": [], "changes": []}
+    settled = ("supersedes", "amends")
+    said = {f.fact_id: _ts(f.stated_at).date() for f in facts}
+    dates: dict[str, set] = {}
+    for f in facts:
+        if f.fact_type == "deadline_todo":
+            continue
+        ch = notes.get(f.fact_id, none)["changes"]
+        own = {f.event_date} if f.event_date and f.event_date > said[f.fact_id] else set()
+        own -= {c["new_date"] for c in ch if c["relation"] in ("disputed", "rejected")}
+        dates[f.fact_id] = own | {c["new_date"] for c in ch if c["relation"] in settled and c["new_date"]
+                                  and c["new_date"] >= said[f.fact_id]}
+
+    def moves(fid, day):
+        return [c for c in notes.get(fid, none)["changed_by"] if c["relation"] == "supersedes"
+                or (c["relation"] == "amends" and c["old_date"] == day != c["new_date"])]
+
+    def gone(fid, day) -> bool:
+        """In `dates` = it has a row, or is itself gone for a later one that has."""
+        return any(c["new_date"] and (c["new_date"] in todo_dates.get(c["fact_id"], ())
+                                      or c["new_date"] in dates.get(c["fact_id"], ())) for c in moves(fid, day))
+
     out = []
     for f in facts:
-        if f.fact_type == "deadline_todo" or f.status == "superseded":
-            continue
-        n = notes.get(f.fact_id, {"changed_by": [], "changes": []})
-        when = f.event_date or max((c["new_date"] for c in n["changes"]
-                                    if c["relation"] in ("supersedes", "amends") and c["new_date"]), default=None)
-        if when is None or when <= _ts(f.stated_at).date():
-            continue
-        if any(c["relation"] == "amends" and c["new_date"] and c["old_date"] == when != c["new_date"]
-               and c["fact_id"] not in todo_undated for c in n["changed_by"]):
-            continue
-        d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
-        d["when"], d["unverified"] = when, f.speaker_role != "lawyer" or f.fact_type == "client_statement"
-        out.append((when, _ts(f.stated_at), f.session_id, f.quote_start, d))
+        for when in dates.get(f.fact_id, ()):
+            if gone(f.fact_id, when):
+                continue
+            d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
+            d["when"], d["unverified"] = when, f.speaker_role != "lawyer" or f.fact_type == "client_statement"
+            d["new_date_unknown"] = bool(moves(f.fact_id, when))
+            out.append((when, _ts(f.stated_at), f.session_id, f.quote_start, d))
     return [t[4] for t in sorted(out, key=lambda t: t[:4])]
 
 
@@ -638,6 +659,9 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
         replaced = any(c["relation"] == "supersedes" and c["new_date"] for c in settled)
         d["act_by"] = min([x for x in (None if replaced else f.due_date,
                                        *(c["new_date"] for c in by)) if x], default=None)
+        if d["act_by"] is None:        # no date of its own: the one it gave an older statement
+            d["act_by"] = min((c["new_date"] for c in d["changes"]
+                               if c["relation"] in ("supersedes", "amends") and c["new_date"]), default=None)
         # It leaves the list only when what replaced it is on the list, with its date, and
         # nobody has said anything else about it that is still unsettled.
         successor = len(settled) == len(by) and any(
@@ -649,6 +673,9 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
             items.append((_ALERT_RANK[d["date_alert"]], d["act_by"] is None,
                           d["act_by"] or _ts(f.stated_at).date(), _ts(f.stated_at), f.quote_start, d))
     items.sort(key=lambda t: t[:5])
+    todo_dates = {f.fact_id: {f.due_date} for f in facts}
+    for d in (*(t[5] for t in items), *changed):
+        todo_dates[d["fact_id"]].add(d["act_by"])
     old_side = {f.fact_id: f for f in (await db.execute(
         select(MemoryFactModel).where(MemoryFactModel.client_id == client_id))).scalars()}
     confirm = []
@@ -662,7 +689,7 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
     confirm.sort(key=lambda t: t[:3])
     return {"client_id": client_id, "dropped_at_read": dropped, "items": [t[5] for t in items],
             "changed_items": changed, "to_confirm": [t[3] for t in confirm],
-            "coming_events": _coming_events(every, sessions, links, ents, notes)}
+            "coming_events": _coming_events(every, sessions, links, ents, notes, todo_dates)}
 
 
 async def graph(db: AsyncSession, client_id: str) -> dict:

@@ -515,7 +515,7 @@ def _iso_day(v) -> date | None:
 
 _CHANGE_WORDS = re.compile(
     "收回|撤回|撤销|更正|纠正|修正|更新|改掉|搁置|改为|改成|改到|改在|改至|改期|更改|变更|作废|取代|代替|"
-    "取消|顺延|延长|延期|延至|延到|推迟|提前|宽限|有误|错|而非|[不弗勿](?:再|算|准确|是)|"      # 弗/勿: Shanghainese 不
+    "取消|顺延|延长|延期|延至|延到|推迟|提前|宽限|有误|错|而非|[不弗]再|[不弗勿](?:算|准确)|(?<!是)[不弗勿]是|"      # 弗/勿: Shanghainese 不
     r"withdr[ae]w|correct|mistake|wrong|instead|no longer|cancel|postpone|extend|bring forward|"
     r"\b(?:moved|changed|replaced?s?)\b", re.I)
 
