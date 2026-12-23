@@ -642,6 +642,20 @@ def test_a_dated_to_do_that_also_moves_the_hearing(events):
     assert (both, "2026-09-03", False) in rows and SUMMONS not in [r[0] for r in rows]
 
 
+@pytest.mark.parametrize("kind", ["part", "full"])
+def test_the_hearing_a_dated_to_do_moved_moves_again(events, kind):
+    env, cid, _ = events
+    both, last = "8月15日前交材料，开庭改到9月3日", "开庭改到9月9日"
+    send = _one_talk_later(env, cid, "律师：八月十五号前交材料，开庭改到九月三号。\n客户：好的，我晓得了。\n律师：不对，开庭改到九月九号。\n",
+                           {**_fact("deadline_todo", both, "八月十五号前交材料，开庭改到九月三号"), "due_date": "2026-08-15"},
+                           _fact("document", last, "不对，开庭改到九月九号"))
+    sent = send((SUMMONS, both, _moved("2026-09-03")), (both, last, _moved(
+        "2026-09-09", "2026-09-03", kind, withdrawal="不对，开庭改到九月九号", still="8月15日前交材料" if kind == "part" else None)))
+    assert sent == ({"supersedes": 1, "amends": 1} if kind == "part" else {"supersedes": 2})
+    assert {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"]}[both] == "2026-08-15"
+    assert [r for r in _rows(env, cid) if r[0] in (SUMMONS, both, last)] == [(last, "2026-09-09", False)]
+
+
 def test_a_date_settled_for_one_statement_and_waiting_for_another(events):
     env, cid, _ = events
     heard = "法院来电，开庭改到9月3日"

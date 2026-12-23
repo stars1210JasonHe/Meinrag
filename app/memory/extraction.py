@@ -576,8 +576,9 @@ def plan_submitted_links(facts: list[FactRef], pairs: list) -> tuple[list[Planne
             f"{relation}: the statement of {_ts(newer.stated_at):%Y-%m-%d %H:%M} about the one of "
             f"{_ts(older.stated_at):%Y-%m-%d %H:%M} ({LINKS_PROMPT_VERSION})",
             relation=relation, changed=_short(p.get("changed")), still_holds=still,
-            old_date=older.due_date or _iso_day(p.get("old_date")),
-            # due_date is what the newer one is due, not when the hearing it moves will be
+            # due_date is when that one is due, not when the hearing it also speaks of will be
+            old_date=(older.due_date or _iso_day(p.get("old_date")) if newer.fact_type == "deadline_todo"
+                      else _iso_day(p.get("old_date")) or older.due_date),
             new_date=(newer.due_date or _iso_day(p.get("new_date")) if older.fact_type == "deadline_todo"
                       else _iso_day(p.get("new_date")) or newer.due_date)))
     return links, dropped

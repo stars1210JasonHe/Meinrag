@@ -501,7 +501,7 @@ def _date_alert(lk, old) -> str | None:
                              and old.fact_type == "deadline_todo") else None
     if lk.new_date is None:
         return "unknown"
-    return "earlier" if lk.new_date < lk.old_date else None
+    return "earlier" if lk.new_date < max(lk.old_date, old.due_date or lk.old_date) else None
 
 
 async def _notes(db, client_id, sessions, links) -> dict[str, dict[str, list[dict]]]:
@@ -591,13 +591,13 @@ _ALERT_RANK = {"earlier": 0, "unknown": 1, None: 2}
 _SETTLED = ("supersedes", "amends")
 
 
-def _given_dates(changes) -> set:
-    """The new dates of the settled changes a statement makes. Not a date that another of its
-    links still puts to the lawyer, or that the lawyer rejected there, unless the lawyer
+def _given_dates(changes, said) -> set:
+    """The new dates of the settled changes a statement makes, from the day it was said on
+    (earlier ones are over). Not a date that another of its links still puts to the lawyer, or that the lawyer rejected there, unless the lawyer
     decided this one: one sentence can be settled for one older statement and not for another."""
     held = {c["new_date"] for c in changes if c["relation"] in ("disputed", "rejected")}
     return {c["new_date"] for c in changes if c["relation"] in _SETTLED and c["new_date"]
-            and (c["new_date"] not in held or c["decided_by"])}
+            and c["new_date"] >= said and (c["new_date"] not in held or c["decided_by"])}
 
 
 def _coming_events(facts, sessions, links, ents, notes, todo_dates) -> list[dict]:
@@ -619,7 +619,7 @@ def _coming_events(facts, sessions, links, ents, notes, todo_dates) -> list[dict
     dates: dict[str, set] = {}
     for f in facts:
         ch = notes.get(f.fact_id, none)["changes"]
-        given = {x for x in _given_dates(ch) if x >= said[f.fact_id]}
+        given = _given_dates(ch, said[f.fact_id])
         if f.fact_type == "deadline_todo":
             dates[f.fact_id] = given - todo_dates[f.fact_id]
             continue
@@ -627,9 +627,9 @@ def _coming_events(facts, sessions, links, ents, notes, todo_dates) -> list[dict
         dates[f.fact_id] = given | (own - {c["new_date"] for c in ch if c["relation"] in ("disputed", "rejected")})
 
     def moves(fid, day):
-        """Of several dates, a replacement that names one of them moves that one only."""
+        """Of several dates, a replacement moves only the one it names."""
         return [c for c in notes.get(fid, none)["changed_by"]
-                if (c["relation"] == "supersedes" and (c["old_date"] == day or c["old_date"] not in dates[fid]))
+                if (c["relation"] == "supersedes" and (c["old_date"] == day or len(dates[fid]) == 1))
                 or (c["relation"] == "amends" and c["old_date"] == day != c["new_date"])]
 
     def gone(fid, day) -> bool:
@@ -671,9 +671,11 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
         settled = [c for c in by if c["relation"] in ("supersedes", "amends")]
         d["date_alert"] = min((c["date_alert"] for c in by if c not in settled or c["date_alert"] == "unknown"),
                               key=_ALERT_RANK.get, default=None)
-        replaced = any(c["relation"] == "supersedes" and c["new_date"] for c in settled)
+        # a replacement that names another date (the hearing it also spoke of) leaves this one
+        replaced = any(c["relation"] == "supersedes" and c["new_date"]
+                       and (not f.due_date or c["old_date"] in (None, f.due_date)) for c in settled)
         # its own date; without one, the date it gave an older statement
-        own = f.due_date or min(_given_dates(d["changes"]), default=None)
+        own = f.due_date or min(_given_dates(d["changes"], _ts(f.stated_at).date()), default=None)
         d["act_by"] = min([x for x in (None if replaced else own, *(c["new_date"] for c in by)) if x], default=None)
         # It leaves the list only when what replaced it is on the list, with its date, and
         # nobody has said anything else about it that is still unsettled.
