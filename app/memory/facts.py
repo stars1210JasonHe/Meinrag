@@ -663,6 +663,28 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
     notes = await _notes(db, client_id, sessions, links)
     listed = {f.fact_id: f.due_date for f in facts if f.status == "open"}
     items, changed = [], []
+    # Links run from later to earlier statements only, so walking them the other way ends.
+    by_of = {fid: [c for c in n["changed_by"] if c["relation"] != "rejected"] for fid, n in notes.items()}
+    due = {f.fact_id: f.due_date for f in facts}
+
+    def moved_to(c) -> set:
+        """The new date of a change, and what became of that date since."""
+        if not c["new_date"]:
+            return set()
+        return {c["new_date"]}.union(*(moved_to(x) for x in by_of.get(c["fact_id"], ())
+                                       if x["relation"] == "supersedes" or x["old_date"] in (None, c["new_date"])))
+
+    def replaced_on_list(fid) -> bool:
+        """Every change settled, and what replaced it is on the list with its date, or was
+        itself replaced by one that is. A replacement that speaks of another date (the hearing
+        it also names) does not count: this one's own date would be on no list."""
+        by = by_of.get(fid, ())
+        return all(c["relation"] in _SETTLED for c in by) and any(
+            c["relation"] == "supersedes" and c["fact_id"] in due
+            and (not due[fid] or c["old_date"] in (None, due[fid]))
+            and ((c["fact_id"] in listed and bool(listed[c["fact_id"]] or not (due[fid] or c["new_date"])))
+                 or replaced_on_list(c["fact_id"])) for c in by)
+
     for f in facts:
         if f.status == "done":
             continue
@@ -676,13 +698,10 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
                        and (not f.due_date or c["old_date"] in (None, f.due_date)) for c in settled)
         # its own date; without one, the date it gave an older statement
         own = f.due_date or min(_given_dates(d["changes"], _ts(f.stated_at).date()), default=None)
-        d["act_by"] = min([x for x in (None if replaced else own, *(c["new_date"] for c in by)) if x], default=None)
+        d["act_by"] = min([x for x in (None if replaced else own, *(x for c in by for x in moved_to(c))) if x], default=None)
         # It leaves the list only when what replaced it is on the list, with its date, and
         # nobody has said anything else about it that is still unsettled.
-        successor = len(settled) == len(by) and any(
-            c["relation"] == "supersedes" and c["fact_id"] in listed
-            and (listed[c["fact_id"]] or not (f.due_date or c["new_date"])) for c in settled)
-        if successor:
+        if replaced_on_list(f.fact_id):
             changed.append(d)
         else:
             items.append((_ALERT_RANK[d["date_alert"]], d["act_by"] is None,

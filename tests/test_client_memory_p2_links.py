@@ -700,3 +700,43 @@ def test_an_unsure_date_stays_since_no_other_list_has_it(events):
 def test_words_of_change_in_shanghainese_count_like_in_mandarin(words, says):
     assert ex._says_it_changes(words, f"现在{words}。") is says
     assert not ex._says_it_changes(words, "另外一句话")            # it must be in the quote
+
+
+@pytest.mark.parametrize("by", ["deadline_todo", "document"])
+@pytest.mark.parametrize("kind", ["full", "part"])
+def test_a_deadline_moved_twice_never_shows_the_date_in_between(events, by, kind):
+    """14 August gave way to 10 August: whoever still reads the 14th is late."""
+    env, cid, _ = events
+    quotes = ["签约的期限是六月三十号", "更正一下，签约期限改到八月十四号", "不对，签约期限改到八月十号"]
+    texts, dates = ["6月30日前签约", "签约改到8月14日前", "签约改到8月10日前"], ["2026-06-30", "2026-08-14", "2026-08-10"]
+    send = _one_talk_later(env, cid, "".join(f"律师：{q}。\n客户：好的，我晓得了。\n" for q in quotes), *(
+        {**_fact(t, x, q), "due_date": d if t == "deadline_todo" else None}
+        for t, x, q, d in zip(["deadline_todo", by, by], texts, quotes, dates)))
+    # the second change says so only of the statement in between, as in the live data
+    assert send((texts[0], texts[1], _moved(dates[1], dates[0], withdrawal=quotes[1])),
+                (texts[1], texts[2], _moved(dates[2], dates[1], kind, withdrawal=quotes[2]))) == (
+                    {"supersedes": 2} if kind == "full" else {"supersedes": 1, "amends": 1})
+    o = env.get(cid, "open-items")
+    act_by = {i["text"]: i["act_by"] for i in o["items"] if i["text"] in texts}
+    off = {i["text"] for i in o["changed_items"]}
+    if by == "document":
+        assert act_by == {texts[0]: dates[2]} and not off
+        assert [r for r in _rows(env, cid) if r[0] in texts] == [(texts[2], dates[2], False)]
+    elif kind == "full":
+        assert act_by == {texts[2]: dates[2]} and off == set(texts[:2])
+    else:                                                     # partly changed: it stays, with the earlier date
+        assert set(act_by.values()) == {dates[2]} and texts[2] in act_by
+
+
+def test_a_change_of_the_hearing_does_not_take_the_deadline_beside_it_off_the_list(events):
+    """The model calls it a full replacement, but the date it names is the hearing's."""
+    env, cid, _ = events
+    quotes = ["材料八月二十号前交", "更正一下，材料八月十五号前交，开庭改到八月二十七号", "不对，开庭改到九月三号，你准备一下"]
+    texts = ["8月20日前交材料", "8月15日前交材料，开庭改到8月27日", "准备9月3日开庭"]
+    dates = ["2026-08-20", "2026-08-15", "2026-09-03"]
+    send = _one_talk_later(env, cid, "".join(f"律师：{q}。\n客户：好的，我晓得了。\n" for q in quotes), *(
+        {**_fact("deadline_todo", x, q), "due_date": d} for x, q, d in zip(texts, quotes, dates)))
+    assert send((texts[0], texts[1], _moved(dates[1], dates[0], withdrawal=quotes[1])),
+                (texts[1], texts[2], _moved(dates[2], "2026-08-27", withdrawal=quotes[2]))) == {"supersedes": 2}
+    act_by = {i["text"]: i["act_by"] for i in env.get(cid, "open-items")["items"] if i["text"] in texts}
+    assert act_by[texts[1]] == dates[1] and act_by[texts[2]] == dates[2]
