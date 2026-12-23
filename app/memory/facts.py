@@ -588,14 +588,41 @@ async def timeline(db: AsyncSession, client_id: str) -> dict:
 _ALERT_RANK = {"earlier": 0, "unknown": 1, None: 2}
 
 
+def _coming_events(facts, sessions, links, ents, notes) -> list[dict]:
+    """Things said to happen on a day after the one they were said on, which are not to-dos: a
+    hearing is often stored as a statement or a document, and would be on no list. Not
+    deadlines, and never merged with them: something else may be due on the same day.
+    A statement that was replaced, or whose date moved, is left out; the date it moved to
+    counts for the newer one, also when only the link has it (once the change is settled)."""
+    todo_undated = {f.fact_id for f in facts if f.fact_type == "deadline_todo" and not f.due_date}
+    out = []
+    for f in facts:
+        if f.fact_type == "deadline_todo" or f.status == "superseded":
+            continue
+        n = notes.get(f.fact_id, {"changed_by": [], "changes": []})
+        when = f.event_date or max((c["new_date"] for c in n["changes"]
+                                    if c["relation"] in ("supersedes", "amends") and c["new_date"]), default=None)
+        if when is None or when <= _ts(f.stated_at).date():
+            continue
+        if any(c["relation"] == "amends" and c["new_date"] and c["old_date"] == when != c["new_date"]
+               and c["fact_id"] not in todo_undated for c in n["changed_by"]):
+            continue
+        d = _fact_dict(f, sessions[f.session_id], links, ents, notes)
+        d["when"], d["unverified"] = when, f.speaker_role != "lawyer" or f.fact_type == "client_statement"
+        out.append((when, _ts(f.stated_at), f.session_id, f.quote_start, d))
+    return [t[4] for t in sorted(out, key=lambda t: t[:4])]
+
+
 async def open_items(db: AsyncSession, client_id: str) -> dict:
     """items: what is due. act_by is the date that counts now; while a change is not settled it
     is the EARLIEST date anyone gives, and an item whose date may be earlier than the one on
     record, or unclear (date_alert), comes first: following the record could be too late.
     changed_items: deadlines replaced as a whole by one that is itself in items. A deadline of
     which only part changed stays, with its date: twice on the list is better than missing.
-    to_confirm: what only the lawyer can settle."""
-    facts, sessions, dropped = await _verified_facts(db, client_id, fact_type="deadline_todo")
+    to_confirm: what only the lawyer can settle.
+    coming_events: dated things ahead that are not deadlines (_coming_events)."""
+    every, sessions, dropped = await _verified_facts(db, client_id)
+    facts = [f for f in every if f.fact_type == "deadline_todo"]
     links, ents = await _links(db, client_id), await _entity_names(db, client_id)
     notes = await _notes(db, client_id, sessions, links)
     listed = {f.fact_id: f.due_date for f in facts if f.status == "open"}
@@ -634,7 +661,8 @@ async def open_items(db: AsyncSession, client_id: str) -> dict:
                     "old_stated_at": f.stated_at, "new": c}))
     confirm.sort(key=lambda t: t[:3])
     return {"client_id": client_id, "dropped_at_read": dropped, "items": [t[5] for t in items],
-            "changed_items": changed, "to_confirm": [t[3] for t in confirm]}
+            "changed_items": changed, "to_confirm": [t[3] for t in confirm],
+            "coming_events": _coming_events(every, sessions, links, ents, notes)}
 
 
 async def graph(db: AsyncSession, client_id: str) -> dict:

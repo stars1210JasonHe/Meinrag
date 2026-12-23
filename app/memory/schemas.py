@@ -275,6 +275,13 @@ class OpenItem(FactOut):
     date_alert: Literal["earlier", "unknown"] | None
 
 
+class ComingEvent(FactOut):
+    """Not a deadline: something said to happen on `when`. Show it apart from items, with its
+    quote and session; unverified = only someone other than the lawyer said it."""
+    when: _date
+    unverified: bool
+
+
 class ToConfirm(BaseModel):
     """Someone other than the lawyer changed what the lawyer said. new.link_id is what
     POST .../links/{link_id}/decision takes."""
@@ -292,6 +299,7 @@ class OpenItemsResponse(BaseModel):
     items: list[OpenItem]            # possibly earlier dates first, then by act_by
     changed_items: list[OpenItem]    # their successor is in items
     to_confirm: list[ToConfirm]
+    coming_events: list[ComingEvent]    # by date; may fall on the same day as an item
 
 
 class LinkDecisionRequest(BaseModel):
